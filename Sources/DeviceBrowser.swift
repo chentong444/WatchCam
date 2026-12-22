@@ -87,7 +87,7 @@ final class DeviceBrowser: ObservableObject {
                     if h.contains(":") && !h.hasPrefix("[") {
                         h = "[\(h)]"
                     }
-                    url = URL(string: "http://\(h):\(port.rawValue)/")
+                    url = URL(string: "http://\(h):\(port.rawValue)/stream")
                 }
                 finish(url)
             case .failed:

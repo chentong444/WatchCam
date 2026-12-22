@@ -27,6 +27,10 @@ final class CameraServer: NSObject, ObservableObject {
     @Published var quality: Int = 1
     @Published var startedAt: Date?
     @Published var lastError: String?
+    /// 局域网网页访问端口（首选 8080，被占用时退回系统分配）
+    @Published var port: UInt16 = 0
+    /// 本机 Wi-Fi 地址，用于拼出 `http://<ip>:<port>/`
+    @Published var localIP: String?
 
     let session = AVCaptureSession()
 
@@ -88,7 +92,10 @@ final class CameraServer: NSObject, ObservableObject {
                 self.clients = 0
                 self.fps = 0
                 self.startedAt = nil
+                self.port = 0
+                self.localIP = nil
                 self.state = .idle
+                UIApplication.shared.isIdleTimerDisabled = false
             }
         }
     }
@@ -127,6 +134,7 @@ final class CameraServer: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.state = .running
                 self.startedAt = Date()
+                UIApplication.shared.isIdleTimerDisabled = true
             }
             self.startListener()
         }
@@ -182,29 +190,52 @@ final class CameraServer: NSObject, ObservableObject {
 
     // MARK: - 局域网服务
 
-    private func startListener() {
+    private static let preferredPort: UInt16 = 8080
+
+    private func startListener(port: UInt16 = CameraServer.preferredPort) {
         do {
             let params = NWParameters.tcp
             params.includePeerToPeer = true
-            let l = try NWListener(using: params)
+            let endpointPort = NWEndpoint.Port(rawValue: port) ?? .any
+            let l = try NWListener(using: params, on: endpointPort)
             l.service = NWListener.Service(name: UIDevice.current.name, type: "_watchcam._tcp")
             l.newConnectionHandler = { [weak self] conn in
                 self?.accept(conn)
             }
-            l.stateUpdateHandler = { [weak self] state in
-                if case .failed(let error) = state {
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                guard let self = self else { return }
+                switch state {
+                case .ready:
+                    let actual = l?.port?.rawValue ?? port
                     DispatchQueue.main.async {
-                        self?.lastError = error.localizedDescription
+                        self.port = actual
+                        self.localIP = CameraServer.wifiAddress()
                     }
+                case .failed(let error):
+                    // 首选端口被占用时退回系统分配端口，保证网页总能打开
+                    if port != 0 {
+                        self.startListener(port: 0)
+                    } else {
+                        DispatchQueue.main.async {
+                            self.lastError = error.localizedDescription
+                        }
+                    }
+                default:
+                    break
                 }
             }
             l.start(queue: netQueue)
             netQueue.async {
+                self.listener?.cancel()
                 self.listener = l
             }
         } catch {
-            DispatchQueue.main.async {
-                self.lastError = error.localizedDescription
+            if port != 0 {
+                startListener(port: 0)
+            } else {
+                DispatchQueue.main.async {
+                    self.lastError = error.localizedDescription
+                }
             }
         }
     }
@@ -234,16 +265,195 @@ final class CameraServer: NSObject, ObservableObject {
                 self.pending[id] = nil
             }
             if let data = data, !data.isEmpty {
-                self.clientsMap[id] = conn
-                let count = self.clientsMap.count
-                DispatchQueue.main.async {
-                    self.clients = count
-                }
-                self.sendHeader(to: conn)
+                self.handleRequest(conn, data: data)
             } else if error != nil || isComplete {
                 self.drop(conn)
             }
         }
+    }
+
+    /// 浏览器打开 `/` 返回网页，`/stream` 是 MJPEG 流，`/snapshot.jpg` 是单帧截图。
+    private func handleRequest(_ conn: NWConnection, data: Data) {
+        let path = CameraServer.path(from: String(decoding: data, as: UTF8.self))
+        switch path {
+        case "/", "/index.html":
+            let html = CameraServer.pageHTML(name: UIDevice.current.name)
+            respond(conn, status: "200 OK", type: "text/html; charset=utf-8", body: Data(html.utf8))
+        case "/stream", "/mjpeg", "/video":
+            let id = ObjectIdentifier(conn)
+            clientsMap[id] = conn
+            let count = clientsMap.count
+            DispatchQueue.main.async {
+                self.clients = count
+            }
+            sendHeader(to: conn)
+        case "/snapshot.jpg":
+            if let jpeg = latestJPEG {
+                respond(conn, status: "200 OK", type: "image/jpeg", body: jpeg)
+            } else {
+                respond(conn, status: "503 Service Unavailable", type: "text/plain; charset=utf-8",
+                        body: Data("画面尚未就绪，请稍后重试。".utf8))
+            }
+        case "/favicon.ico":
+            respond(conn, status: "204 No Content", type: "image/x-icon", body: Data())
+        default:
+            respond(conn, status: "404 Not Found", type: "text/plain; charset=utf-8",
+                    body: Data("Not Found".utf8))
+        }
+    }
+
+    private func respond(_ conn: NWConnection, status: String, type: String, body: Data) {
+        var head = "HTTP/1.1 \(status)\r\n"
+        head += "Content-Type: \(type)\r\n"
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "Connection: close\r\n\r\n"
+        var packet = Data(head.utf8)
+        packet.append(body)
+        conn.send(content: packet, completion: .contentProcessed { [weak self] _ in
+            self?.drop(conn)
+        })
+    }
+
+    private static func path(from request: String) -> String {
+        let firstLine = request.components(separatedBy: "\r\n").first ?? request
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2 else { return "/" }
+        var p = String(parts[1])
+        if let q = p.firstIndex(of: "?") {
+            p = String(p[..<q])
+        }
+        if p.isEmpty { p = "/" }
+        return p
+    }
+
+    /// 取本机局域网 IPv4：优先 Wi-Fi (en0)，其次热点/有线桥接。
+    static func wifiAddress() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var found: [(name: String, ip: String)] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = ptr {
+            let ifa = p.pointee
+            if let addr = ifa.ifa_addr, Int32(addr.pointee.sa_family) == AF_INET {
+                let flags = Int32(ifa.ifa_flags)
+                if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0 {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        found.append((String(cString: ifa.ifa_name), String(cString: host)))
+                    }
+                }
+            }
+            ptr = ifa.ifa_next
+        }
+        let usable = found.filter { !$0.ip.hasPrefix("169.254.") }
+        for name in ["en0", "en1", "en2", "bridge100", "bridge0"] {
+            if let hit = usable.first(where: { $0.name == name }) {
+                return hit.ip
+            }
+        }
+        return usable.first?.ip
+    }
+
+    /// 局域网设备用浏览器打开 `/` 时看到的页面：深色取景框 + 实时画面 + 截图/全屏。
+    static func pageHTML(name: String) -> String {
+        let safeName = name
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+        return """
+        <!doctype html>
+        <html lang="zh-CN">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="theme-color" content="#0B0F14">
+        <title>守望 Cam · \(safeName)</title>
+        <style>
+          *{box-sizing:border-box}
+          html,body{margin:0;height:100%;background:#0B0F14;color:#F2F4F7;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+          body{display:flex;flex-direction:column}
+          header{display:flex;align-items:center;gap:10px;padding:12px 16px;padding-top:max(12px,env(safe-area-inset-top))}
+          .dot{width:8px;height:8px;border-radius:50%;background:#2DD4BF;box-shadow:0 0 0 4px rgba(45,212,191,.16);flex:none}
+          .dot.off{background:#F04438;box-shadow:0 0 0 4px rgba(240,68,56,.16)}
+          .title{font-size:14px;font-weight:600;letter-spacing:.01em}
+          .sub{font-size:11px;color:#8A929E;margin-top:2px}
+          .clock{margin-left:auto;font:500 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#A3ACB9}
+          #stage{flex:1;min-height:0;background:#000;display:flex;align-items:center;justify-content:center;position:relative}
+          #stage img{width:100%;height:100%;object-fit:contain;display:block}
+          #hint{position:absolute;font-size:13px;color:#A3ACB9}
+          footer{display:flex;gap:10px;padding:12px 16px;padding-bottom:max(12px,env(safe-area-inset-bottom))}
+          .btn{flex:1;display:flex;align-items:center;justify-content:center;height:44px;border-radius:13px;font-size:14px;font-weight:600;text-decoration:none;border:0;cursor:pointer;background:#1C2027;color:#F2F4F7;font-family:inherit}
+          .btn.primary{background:#0FB5A5;color:#04211E}
+        </style>
+        </head>
+        <body>
+        <header>
+          <span class="dot off" id="dot"></span>
+          <div>
+            <div class="title">守望 Cam · \(safeName)</div>
+            <div class="sub" id="state">正在连接画面…</div>
+          </div>
+          <div class="clock" id="clock">--:--:--</div>
+        </header>
+        <div id="stage">
+          <img id="v" alt="实时画面">
+          <div id="hint">正在获取实时画面…</div>
+        </div>
+        <footer>
+          <button class="btn" id="fs">全屏</button>
+          <a class="btn" href="/snapshot.jpg" download="watchcam.jpg">截图</a>
+          <button class="btn primary" id="re">重新连接</button>
+        </footer>
+        <script>
+          var v = document.getElementById('v');
+          var dot = document.getElementById('dot');
+          var state = document.getElementById('state');
+          var hint = document.getElementById('hint');
+          var clock = document.getElementById('clock');
+          var connected = false;
+          function connect() {
+            connected = false;
+            dot.className = 'dot off';
+            state.textContent = '正在连接画面…';
+            hint.style.display = 'block';
+            hint.textContent = '正在获取实时画面…';
+            v.src = '/stream?t=' + Date.now();
+            setTimeout(function () {
+              if (!connected) {
+                connected = true;
+                dot.className = 'dot';
+                state.textContent = '实时画面 · 局域网直连';
+                hint.style.display = 'none';
+              }
+            }, 1800);
+          }
+          v.onerror = function () {
+            connected = false;
+            dot.className = 'dot off';
+            state.textContent = '连接中断，正在重试…';
+            hint.style.display = 'block';
+            hint.textContent = '连接中断，正在重试…';
+            setTimeout(connect, 1500);
+          };
+          document.getElementById('re').onclick = connect;
+          document.getElementById('fs').onclick = function () {
+            var el = document.documentElement;
+            if (el.requestFullscreen) { el.requestFullscreen(); }
+            else if (el.webkitRequestFullscreen) { el.webkitRequestFullscreen(); }
+          };
+          setInterval(function () {
+            var d = new Date();
+            clock.textContent = d.toTimeString().slice(0, 8);
+          }, 1000);
+          connect();
+        </script>
+        </body>
+        </html>
+        """
     }
 
     private func sendHeader(to conn: NWConnection) {

@@ -1,4 +1,5 @@
-﻿import Network
+﻿import CoreImage
+import Network
 import SwiftUI
 import UIKit
 import WebKit
@@ -14,6 +15,7 @@ struct DevicesView: View {
     @EnvironmentObject private var browser: DeviceBrowser
     @State private var watching: WatchTarget?
     @State private var alertText: String?
+    @State private var copied = false
 
     var body: some View {
         ZStack {
@@ -39,6 +41,10 @@ struct DevicesView: View {
                     }
 
                     heroCard
+
+                    if case .running = server.state {
+                        webAccessCard
+                    }
 
                     HStack {
                         Text("附近设备")
@@ -237,7 +243,7 @@ struct DevicesView: View {
                     Text("正在监控中")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.wcText)
-                    Text("同一 Wi-Fi 下的观看端可发现这台设备")
+                    Text("同一 Wi-Fi 下用浏览器打开下方地址即可观看")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Color.wcText3)
                         .lineLimit(1)
@@ -258,6 +264,78 @@ struct DevicesView: View {
             }
             .padding(.top, 14)
         }
+    }
+
+    // MARK: - 局域网网页访问
+
+    private var accessURL: String? {
+        guard let ip = server.localIP, server.port != 0 else { return nil }
+        return "http://\(ip):\(server.port)/"
+    }
+
+    private var webAccessCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "globe")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.wcAccentInk)
+                Text("局域网网页访问")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.wcText)
+                Spacer()
+                Text("无需装 App")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.wcText3)
+            }
+
+            if let url = accessURL {
+                HStack(alignment: .top, spacing: 14) {
+                    QRCodeView(text: url)
+                        .frame(width: 92, height: 92)
+                        .padding(8)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(url)
+                            .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color.wcText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                        Text("同一 Wi-Fi 下的电脑或手机，用浏览器打开这个地址，或扫左侧二维码，就能看实时画面。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color.wcText2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            UIPasteboard.general.string = url
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                                copied = false
+                            }
+                        } label: {
+                            Text(copied ? "已复制" : "复制地址")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Color.wcAccentInk)
+                                .frame(height: 32)
+                                .padding(.horizontal, 12)
+                                .background(Color.wcAccentSoft)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView().tint(Color.wcAccent)
+                    Text("正在获取局域网地址…")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.wcText2)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .wcCard(radius: 20)
     }
 
     private var nearbyEmpty: some View {
@@ -455,5 +533,33 @@ struct StreamWebView: UIViewRepresentable {
 
     final class Coordinator {
         var loaded = false
+    }
+}
+
+// MARK: - 二维码
+
+/// 把局域网地址画成二维码，方便另一台手机直接扫码打开网页。
+struct QRCodeView: View {
+    let text: String
+
+    var body: some View {
+        if let image = QRCodeView.make(text) {
+            Image(uiImage: image)
+                .interpolation(.none)
+                .resizable()
+                .scaledToFit()
+        } else {
+            Color.clear
+        }
+    }
+
+    static func make(_ text: String) -> UIImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+        guard let cg = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }
