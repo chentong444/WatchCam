@@ -1,0 +1,459 @@
+﻿import Network
+import SwiftUI
+import UIKit
+import WebKit
+
+struct WatchTarget: Identifiable {
+    let id = UUID()
+    let name: String
+    let url: URL
+}
+
+struct DevicesView: View {
+    @EnvironmentObject private var server: CameraServer
+    @EnvironmentObject private var browser: DeviceBrowser
+    @State private var watching: WatchTarget?
+    @State private var alertText: String?
+
+    var body: some View {
+        ZStack {
+            Color.wcBg.ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    PageHeader(eyebrow: "守望 Cam", title: "我的设备") {
+                        Button {
+                            browser.start()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(Color.wcText)
+                                .frame(width: 44, height: 44)
+                                .background(Color.wcSurface)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(Color.wcLine, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    heroCard
+
+                    HStack {
+                        Text("附近设备")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Color.wcText)
+                        Spacer()
+                        Text(browser.devices.isEmpty ? "正在搜索…" : "发现 \(browser.devices.count) 台")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color.wcText3)
+                    }
+                    .padding(.top, 8)
+
+                    if browser.devices.isEmpty {
+                        nearbyEmpty
+                    } else {
+                        ForEach(browser.devices) { device in
+                            deviceRow(device)
+                        }
+                    }
+
+                    tipCard
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 28)
+            }
+        }
+        .sheet(item: $watching) { target in
+            WatchPlayerView(deviceName: target.name, url: target.url)
+        }
+        .alert(
+            "无法连接",
+            isPresented: Binding(
+                get: { alertText != nil },
+                set: { if !$0 { alertText = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) { alertText = nil }
+        } message: {
+            Text(alertText ?? "")
+        }
+    }
+
+    // MARK: - 本机卡片
+
+    @ViewBuilder
+    private var heroCard: some View {
+        switch server.state {
+        case .idle:
+            idleHero
+        case .starting:
+            heroShell {
+                HStack(spacing: 12) {
+                    ProgressView().tint(.white)
+                    Text("正在启动摄像头…")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(maxWidth: .infinity, minHeight: 120)
+            }
+        case .running:
+            runningHero
+        case .denied:
+            heroShell {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("需要相机权限")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("请到「设置 > 守望 Cam」中允许使用相机，才能把这台手机当作摄像头。")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .fixedSize(horizontal: false, vertical: true)
+                    accentButton("打开设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        case .failed(let message):
+            heroShell {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("摄像头启动失败")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text(message)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .fixedSize(horizontal: false, vertical: true)
+                    accentButton("重试") {
+                        server.start()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var idleHero: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Circle().fill(Color.wcLive).frame(width: 7, height: 7)
+                Text("这台 iPhone · 可立即使用")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.78))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.08))
+            .clipShape(Capsule())
+
+            Text("把它放在窗边，\n开始守护家里")
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineSpacing(4)
+                .padding(.top, 14)
+
+            Text("后置摄像头 · 局域网直连 · 画面不经过云端")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.white.opacity(0.6))
+                .padding(.top, 6)
+
+            Button {
+                server.start()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "video.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("开始监控")
+                        .font(.system(size: 15, weight: .bold))
+                }
+                .foregroundStyle(Color(hex: 0x04211E))
+                .frame(height: 48)
+                .padding(.horizontal, 20)
+                .background(Color.wcAccent)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 18)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.wcHero)
+        )
+    }
+
+    private var runningHero: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .topLeading) {
+                CameraPreview(session: server.session)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 210)
+                    .clipped()
+
+                HStack {
+                    HStack(spacing: 5) {
+                        Circle().fill(Color.wcRec).frame(width: 7, height: 7)
+                        Text("REC")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                        if let started = server.startedAt {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                Text(Self.elapsed(from: started, to: context.date))
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    Spacer()
+
+                    Text("\(server.clients) 台观看 · \(server.fps) fps")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .padding(10)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(Color.wcLine, lineWidth: 1)
+            )
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("正在监控中")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.wcText)
+                    Text("同一 Wi-Fi 下的观看端可发现这台设备")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color.wcText3)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    server.stop()
+                } label: {
+                    Text("结束监控")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(height: 44)
+                        .padding(.horizontal, 18)
+                        .background(Color.wcRec)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 14)
+        }
+    }
+
+    private var nearbyEmpty: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                ProgressView().tint(Color.wcAccent)
+                Text("正在寻找附近的设备")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.wcText)
+            }
+            Text("在另一台手机上打开守望 Cam，点「开始监控」，并确保两台手机连接同一个 Wi-Fi。")
+                .font(.system(size: 12.5))
+                .foregroundStyle(Color.wcText2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .wcCard(radius: 20)
+    }
+
+    private var tipCard: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 16))
+                .foregroundStyle(Color.wcAccentInk)
+            Text("画面只在局域网内直连，不经过云端。旧手机接上电源、保持 App 在前台即可持续工作。")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.wcText2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.wcAccentSoft)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.top, 4)
+    }
+
+    // MARK: - 通用部件
+
+    private func heroShell<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.wcHero)
+            content().padding(20)
+        }
+    }
+
+    private func accentButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(Color(hex: 0x04211E))
+                .frame(height: 44)
+                .padding(.horizontal, 18)
+                .background(Color.wcAccent)
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func deviceRow(_ device: FoundDevice) -> some View {
+        Button {
+            open(device)
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color(hex: 0x0D1218))
+                    Image(systemName: "video.fill")
+                        .foregroundStyle(Color.wcAccent)
+                }
+                .frame(width: 64, height: 52)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(device.name)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color.wcText)
+                            .lineLimit(1)
+                        Circle().fill(Color.wcLive).frame(width: 7, height: 7)
+                    }
+                    Text("在线 · 局域网直连")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.wcText2)
+                }
+
+                Spacer(minLength: 8)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.wcText3)
+            }
+            .padding(10)
+            .wcCard(radius: 20)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func open(_ device: FoundDevice) {
+        browser.resolve(device.endpoint) { url in
+            if let url = url {
+                watching = WatchTarget(name: device.name, url: url)
+            } else {
+                alertText = "无法解析「\(device.name)」的地址，请确认两台手机在同一个 Wi-Fi 下。"
+            }
+        }
+    }
+
+    static func elapsed(from start: Date, to now: Date) -> String {
+        let total = max(0, Int(now.timeIntervalSince(start)))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return String(format: "%02d:%02d:%02d", h, m, s)
+    }
+}
+
+// MARK: - 全屏观看
+
+struct WatchPlayerView: View {
+    let deviceName: String
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            StreamWebView(url: url).ignoresSafeArea()
+
+            VStack {
+                HStack(spacing: 10) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.black.opacity(0.45))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(deviceName)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                        HStack(spacing: 5) {
+                            Circle().fill(Color(hex: 0x2DD4BF)).frame(width: 6, height: 6)
+                            Text("实时画面 · 局域网直连")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+
+                Spacer()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct StreamWebView: UIViewRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .black
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.backgroundColor = .black
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        if context.coordinator.loaded { return }
+        context.coordinator.loaded = true
+        let html = """
+        <html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+        <body style="margin:0;background:#000;height:100vh;display:flex;align-items:center;justify-content:center;overflow:hidden">
+        <img src="\(url.absoluteString)" style="width:100%;height:100%;object-fit:contain" />
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    final class Coordinator {
+        var loaded = false
+    }
+}

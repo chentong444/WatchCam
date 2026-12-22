@@ -1,0 +1,82 @@
+# 守望 Cam · iOS（SwiftUI）
+
+把旧 iPhone / iPad 变成局域网监控摄像头：一台设备点「开始监控」采集画面，另一台设备在「设备」或「观看」里点开即可全屏观看。画面通过局域网 MJPEG 直连（Bonjour 服务 `_watchcam._tcp`），不经过云端。
+
+> 说明：IPA 是 iOS 应用包，必须在 macOS + Xcode 上编译并由 Apple 证书签名。Windows 无法直接生成可安装的 IPA，本工程提供了两种「一键出 IPA」的方式。
+
+## 方式一：GitHub Actions 自动出 IPA（无需 Mac）
+
+1. 在 GitHub 新建一个空仓库（Private 也可以）。
+2. 把本目录 `WatchCam/` 推上去：
+
+   ```bash
+   cd WatchCam
+   git init -b main
+   git add .
+   git commit -m "WatchCam 1.0.0"
+   git remote add origin https://github.com/<你的账号>/<仓库名>.git
+   git push -u origin main
+   ```
+
+3. 打开仓库的 **Actions → Build iOS IPA**，等待 3–6 分钟跑完。
+4. 在本次运行的页面底部 **Artifacts** 下载 `WatchCam-unsigned-ipa`，解压得到 `WatchCam-unsigned.ipa`。
+
+这是**未签名 IPA**，不能直接双击安装，需要自签：
+
+- Windows / Mac：用 [Sideloadly](https://sideloadly.io/) 或爱思助手，登录自己的 Apple ID 安装（免费账号有效期 7 天，付费开发者账号 1 年）。
+- iPhone 上：用 [AltStore](https://altstore.io/) 安装。
+- 已越狱 / TrollStore 设备可直接安装。
+
+## 方式二：Mac 本地构建
+
+需要 macOS 13+、Xcode 15+、Homebrew：
+
+```bash
+cd WatchCam
+chmod +x scripts/build-ipa.sh
+./scripts/build-ipa.sh
+# 产物：build/WatchCam-unsigned.ipa
+```
+
+想直接得到**已签名 IPA**：用 Xcode 打开 `WatchCam.xcodeproj`（先执行 `xcodegen generate`），在 Target → Signing & Capabilities 里选择自己的 Team，然后用真机运行，或菜单 **Product → Archive → Distribute App → Development / Ad Hoc** 导出 IPA。命令行方式需提供 `DEVELOPMENT_TEAM` 与描述文件。
+
+## 运行要求
+
+- 真机运行（模拟器没有摄像头，会提示启动失败）。
+- 两台设备连接**同一个 Wi-Fi**；首次启动监控时允许「相机」与「本地网络」权限。
+- 观看端首次打开会弹出「本地网络」授权，允许后即可发现设备。
+- 保持 App 在前台、接上电源；iOS 锁屏或切后台会暂停摄像头。
+
+## 已实现功能
+
+| 模块 | 内容 |
+|---|---|
+| 设备 | 本机一键开始/结束监控、实时预览与 REC 计时、观看人数与帧率、附近设备自动发现（Bonjour） |
+| 观看 | 设备列表、全屏观看（WKWebView 渲染 MJPEG）、空态与连接失败提示 |
+| 事件 | 运动侦测（32×24 亮度帧差，8 秒冷却）自动记录事件与截图，空态 |
+| 设置 | 画质切换 720p / 1080p、运动侦测开关、当前状态、隐私说明 |
+
+## 目录
+
+```
+WatchCam/
+├─ project.yml                  XcodeGen 工程定义（含 Info.plist 权限）
+├─ Sources/
+│  ├─ WatchCamApp.swift         入口
+│  ├─ Theme.swift               设计 Token（与 HTML 原型一致）
+│  ├─ CameraServer.swift        摄像头采集 + MJPEG 服务 + Bonjour 广播 + 运动侦测
+│  ├─ DeviceBrowser.swift       Bonjour 搜索与地址解析
+│  ├─ RootView.swift            Tab 容器 + 相机预览
+│  ├─ DevicesView.swift         设备页 + 全屏观看
+│  ├─ WatchView.swift           观看页
+│  ├─ EventsView.swift          事件页
+│  └─ SettingsView.swift        设置页
+├─ scripts/build-ipa.sh         macOS 一键构建
+└─ .github/workflows/ios-ipa.yml  GitHub Actions 自动出包
+```
+
+## 当前限制
+
+- 未实现双向语音对讲、云台变焦、录像回放、端到端加密（局域网内明文 HTTP MJPEG）。
+- 事件仅保存在内存中，重启 App 后清空。
+- 未签名 IPA 依赖自签工具安装；上架 App Store 需要 Apple Developer 账号与正式签名。

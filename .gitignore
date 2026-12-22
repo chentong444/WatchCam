@@ -1,0 +1,6 @@
+build/
+WatchCam.xcodeproj/
+DerivedData/
+.DS_Store
+xcuserdata/
+*.xcworkspace
