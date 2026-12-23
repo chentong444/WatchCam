@@ -52,10 +52,18 @@ final class CameraServer: NSObject, ObservableObject {
     @Published var micOn: Bool = false
     /// 麦克风权限等错误提示
     @Published var micError: String?
+    /// 是否正在录像（网页端或手机端控制）
+    @Published var recording: Bool = false
+    @Published var recordingStartedAt: Date?
+    @Published var recordingError: String?
+    /// 已保存的录像列表（按时间倒序）
+    @Published var recordings: [RecordingItem] = []
 
     let session = AVCaptureSession()
 
     var isMonitoring: Bool { state == .standby || state == .running }
+
+    private let recorder = VideoRecorder()
 
     private let sessionQueue = DispatchQueue(label: "watchcam.session")
     private let frameQueue = DispatchQueue(label: "watchcam.frames")
@@ -81,6 +89,7 @@ final class CameraServer: NSObject, ObservableObject {
     private var viewerPresent = false
     private var cameraWanted = true
     private var micWanted = false
+    private var recordingWanted = false
     private var frontDesired = false
     private var zoomDesired: CGFloat = 1.0
     private var currentPosition: AVCaptureDevice.Position = .back
@@ -109,6 +118,21 @@ final class CameraServer: NSObject, ObservableObject {
 
     private var fpsWindowStart = Date()
     private var fpsFrames = 0
+
+    override init() {
+        super.init()
+        recorder.onError = { [weak self] message in
+            guard let self = self else { return }
+            self.recordingError = message
+            self.recording = false
+            self.recordingStartedAt = nil
+            self.sessionQueue.async {
+                self.recordingWanted = false
+                self.rebuildSession()
+            }
+        }
+        refreshRecordings()
+    }
 
     // MARK: - 对外控制
 
@@ -145,6 +169,17 @@ final class CameraServer: NSObject, ObservableObject {
             self.micWanted = false
             self.frontDesired = false
             self.zoomDesired = 1.0
+            if self.recordingWanted || self.recorder.isRecording {
+                self.recordingWanted = false
+                self.recorder.stop { [weak self] url, _ in
+                    guard let self = self else { return }
+                    self.recording = false
+                    self.recordingStartedAt = nil
+                    if url != nil {
+                        self.refreshRecordings()
+                    }
+                }
+            }
             self.teardownSession()
         }
         netQueue.async { [weak self] in
@@ -182,9 +217,59 @@ final class CameraServer: NSObject, ObservableObject {
                 self.cameraOn = false
                 self.micOn = false
                 self.micError = nil
+                self.recording = false
+                self.recordingStartedAt = nil
+                self.recordingError = nil
                 // port / localIP 保留：监听器还在，重新开始时地址不变
                 self.state = .idle
                 UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+    }
+
+    /// 停止录像（手机端按钮 / 切后台时调用）。
+    func stopRecording() {
+        sessionQueue.async { [weak self] in
+            guard let self = self, self.recordingWanted || self.recorder.isRecording else { return }
+            self.recordingWanted = false
+            self.recorder.stop { [weak self] url, _ in
+                guard let self = self else { return }
+                self.recording = false
+                self.recordingStartedAt = nil
+                if url != nil {
+                    self.refreshRecordings()
+                }
+            }
+            self.rebuildSession()
+        }
+    }
+
+    /// 重新读取录像文件列表，并异步补全每段录像的时长。
+    func refreshRecordings() {
+        let items = RecordingStore.list()
+        recordings = items
+        for item in items {
+            loadDuration(for: item)
+        }
+    }
+
+    /// 删除一段录像。
+    func deleteRecording(_ item: RecordingItem) {
+        try? FileManager.default.removeItem(at: item.url)
+        refreshRecordings()
+    }
+
+    private func loadDuration(for item: RecordingItem) {
+        let url = item.url
+        let id = item.id
+        Task.detached(priority: .utility) { [weak self] in
+            let asset = AVURLAsset(url: url)
+            let time = (try? await asset.load(.duration)) ?? .zero
+            let seconds = CMTimeGetSeconds(time)
+            guard seconds.isFinite, seconds > 0 else { return }
+            await MainActor.run {
+                guard let self = self, let index = self.recordings.firstIndex(where: { $0.id == id }) else { return }
+                self.recordings[index].duration = seconds
             }
         }
     }
@@ -194,6 +279,18 @@ final class CameraServer: NSObject, ObservableObject {
         quality = value
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
+            if self.recordingWanted {
+                // 画质切换会改变分辨率，先结束当前录像
+                self.recordingWanted = false
+                self.recorder.stop { [weak self] url, _ in
+                    guard let self = self else { return }
+                    self.recording = false
+                    self.recordingStartedAt = nil
+                    if url != nil {
+                        self.refreshRecordings()
+                    }
+                }
+            }
             let target = self.preset(for: value)
             self.session.beginConfiguration()
             if self.session.canSetSessionPreset(target) {
@@ -214,6 +311,7 @@ final class CameraServer: NSObject, ObservableObject {
             self.viewerPresent = false
             self.cameraWanted = true
             self.micWanted = false
+            self.recordingWanted = false
             self.frontDesired = false
             self.zoomDesired = 1.0
         }
@@ -223,9 +321,13 @@ final class CameraServer: NSObject, ObservableObject {
             self.captureStartedAt = nil
             self.cameraOn = false
             self.micOn = false
+            self.recording = false
+            self.recordingStartedAt = nil
+            self.recordingError = nil
             self.lastError = nil
             // 待机时也要保持前台亮屏，否则系统会挂起监听
             UIApplication.shared.isIdleTimerDisabled = true
+            self.refreshRecordings()
         }
         ensureListener()
         startSweepTimer()
@@ -267,10 +369,10 @@ final class CameraServer: NSObject, ObservableObject {
 
     // MARK: - 采集会话（全部在 sessionQueue 上执行）
 
-    /// 按当前意愿重建输入/输出：有人观看且需要画面才开摄像头，需要声音才加麦克风。
+    /// 按当前意愿重建输入/输出：有人观看或正在录像且需要画面才开摄像头，需要声音才加麦克风。
     private func rebuildSession() {
-        let wantVideo = viewerPresent && cameraWanted
-        let wantAudio = viewerPresent && micWanted
+        let wantVideo = (viewerPresent || recordingWanted) && cameraWanted
+        let wantAudio = (viewerPresent || recordingWanted) && micWanted
         if !wantVideo && !wantAudio {
             teardownSession()
             return
@@ -490,11 +592,14 @@ final class CameraServer: NSObject, ObservableObject {
             viewerLeaveGeneration += 1
             viewerPresent = true
             if !wasPresent {
-                // 新的一次观看会话：恢复默认的采集意愿（页面重连时保留当前镜头/变焦）
-                cameraWanted = true
-                micWanted = false
-                frontDesired = false
-                zoomDesired = 1.0
+                // 新的一次观看会话：恢复默认的采集意愿（页面重连时保留当前镜头/变焦）；
+                // 录像中保持当前镜头/变焦，避免画面突变。
+                if !recordingWanted {
+                    cameraWanted = true
+                    micWanted = false
+                    frontDesired = false
+                    zoomDesired = 1.0
+                }
                 DispatchQueue.main.async {
                     self.micError = nil
                 }
@@ -509,10 +614,12 @@ final class CameraServer: NSObject, ObservableObject {
             let work = DispatchWorkItem { [weak self] in
                 guard let self = self, self.viewerLeaveGeneration == generation else { return }
                 self.viewerPresent = false
-                self.cameraWanted = true
-                self.micWanted = false
-                self.frontDesired = false
-                self.zoomDesired = 1.0
+                if !self.recordingWanted {
+                    self.cameraWanted = true
+                    self.micWanted = false
+                    self.frontDesired = false
+                    self.zoomDesired = 1.0
+                }
                 self.rebuildSession()
             }
             viewerLeaveWork = work
@@ -777,6 +884,22 @@ final class CameraServer: NSObject, ObservableObject {
             respond(conn, status: "204 No Content", type: "text/plain; charset=utf-8", body: Data())
         case "/control":
             handleControl(conn, query: req.query)
+        case "/recordings":
+            respond(conn, status: "200 OK", type: "application/json; charset=utf-8", body: recordingsData())
+        case "/recording":
+            let name = req.query["name"] ?? ""
+            guard CameraServer.isSafeRecordingName(name) else {
+                respond(conn, status: "400 Bad Request", type: "text/plain; charset=utf-8",
+                        body: Data("文件名无效".utf8))
+                return
+            }
+            let url = VideoRecorder.directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                respond(conn, status: "404 Not Found", type: "text/plain; charset=utf-8",
+                        body: Data("录像不存在".utf8))
+                return
+            }
+            sendFile(conn, url: url, downloadName: name)
         case "/favicon.ico":
             respond(conn, status: "204 No Content", type: "image/x-icon", body: Data())
         default:
@@ -793,6 +916,10 @@ final class CameraServer: NSObject, ObservableObject {
         let action = query["action"] ?? ""
         switch action {
         case "flip":
+            if recorder.isRecording {
+                respondJSON(conn, ok: false, error: "录像中无法切换镜头，请先结束录像")
+                return
+            }
             sessionQueue.async { [weak self] in
                 guard let self = self else { return }
                 self.frontDesired.toggle()
@@ -813,9 +940,64 @@ final class CameraServer: NSObject, ObservableObject {
             sessionQueue.async { [weak self] in
                 guard let self = self else { return }
                 self.cameraWanted = on
+                if !on && self.recordingWanted {
+                    // 关闭摄像头时自动结束录像
+                    self.recordingWanted = false
+                    self.recorder.stop { [weak self] url, _ in
+                        guard let self = self else { return }
+                        self.recording = false
+                        self.recordingStartedAt = nil
+                        if url != nil {
+                            self.refreshRecordings()
+                        }
+                    }
+                }
                 self.rebuildSession()
             }
             respondJSON(conn, ok: true)
+        case "record":
+            let on = (query["on"] ?? "1") != "0"
+            if on {
+                sessionQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    if self.recordingWanted {
+                        self.netQueue.async { self.respondJSON(conn, ok: true) }
+                        return
+                    }
+                    guard self.monitoring else {
+                        self.netQueue.async { self.respondJSON(conn, ok: false, error: "监控已停止") }
+                        return
+                    }
+                    guard self.videoInput != nil else {
+                        self.netQueue.async { self.respondJSON(conn, ok: false, error: "请先打开摄像头再录像") }
+                        return
+                    }
+                    self.recordingWanted = true
+                    let includeAudio = self.micWanted && self.audioInput != nil
+                    self.recorder.start(includeAudio: includeAudio)
+                    DispatchQueue.main.async {
+                        self.recording = true
+                        self.recordingStartedAt = Date()
+                        self.recordingError = nil
+                    }
+                    self.netQueue.async { self.respondJSON(conn, ok: true) }
+                }
+            } else {
+                sessionQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.recordingWanted = false
+                    self.recorder.stop { [weak self] url, _ in
+                        guard let self = self else { return }
+                        self.recording = false
+                        self.recordingStartedAt = nil
+                        if url != nil {
+                            self.refreshRecordings()
+                        }
+                        self.netQueue.async { self.respondJSON(conn, ok: true) }
+                    }
+                    self.rebuildSession()
+                }
+            }
         case "mic":
             let on = (query["on"] ?? "1") != "0"
             if on {
@@ -883,7 +1065,10 @@ final class CameraServer: NSObject, ObservableObject {
                 "maxZoom": Double(self.maxZoom),
                 "viewers": self.clients,
                 "fps": self.fps,
-                "micError": self.micError ?? ""
+                "micError": self.micError ?? "",
+                "recording": self.recording,
+                "recSeconds": self.recordingStartedAt.map { Int(max(0, Date().timeIntervalSince($0))) } ?? 0,
+                "recError": self.recordingError ?? ""
             ]
         }
         return (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{}".utf8)
@@ -896,6 +1081,87 @@ final class CameraServer: NSObject, ObservableObject {
         }
         let body = (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{\"ok\":false}".utf8)
         respond(conn, status: ok ? "200 OK" : "400 Bad Request", type: "application/json; charset=utf-8", body: body)
+    }
+
+    // MARK: - 录像文件下载
+
+    private static func isSafeRecordingName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 128, name.hasSuffix(".mp4") else { return false }
+        if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
+        return true
+    }
+
+    /// 列出录像目录里的 mp4 文件（按修改时间倒序）。
+    private func recordingsData() -> Data {
+        let dir = VideoRecorder.directory
+        var items: [[String: Any]] = []
+        if let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let files = urls.filter { $0.pathExtension.lowercased() == "mp4" }
+            for url in files {
+                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = values?.fileSize ?? 0
+                let date = values?.contentModificationDate ?? Date.distantPast
+                items.append([
+                    "name": url.lastPathComponent,
+                    "size": size,
+                    "mtime": Int(date.timeIntervalSince1970)
+                ])
+            }
+            items.sort { (($0["mtime"] as? Int) ?? 0) > (($1["mtime"] as? Int) ?? 0) }
+        }
+        let dict: [String: Any] = ["items": items]
+        return (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{\"items\":[]}".utf8)
+    }
+
+    /// 分块发送文件（避免把整段录像一次性读进内存）。
+    private func sendFile(_ conn: NWConnection, url: URL, downloadName: String) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let number = attrs[.size] as? NSNumber,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            respond(conn, status: "404 Not Found", type: "text/plain; charset=utf-8", body: Data("录像不存在".utf8))
+            return
+        }
+        let size = number.int64Value
+        var head = "HTTP/1.1 200 OK\r\n"
+        head += "Content-Type: video/mp4\r\n"
+        head += "Content-Length: \(size)\r\n"
+        head += "Content-Disposition: attachment; filename=\"\(downloadName)\"\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "Connection: close\r\n\r\n"
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                try? handle.close()
+                self?.drop(conn)
+                return
+            }
+            self?.sendFileChunk(conn, handle: handle, remaining: size)
+        })
+    }
+
+    private func sendFileChunk(_ conn: NWConnection, handle: FileHandle, remaining: Int64) {
+        if remaining <= 0 {
+            try? handle.close()
+            drop(conn)
+            return
+        }
+        let chunkSize = Int(min(remaining, 256 * 1024))
+        guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+            try? handle.close()
+            drop(conn)
+            return
+        }
+        conn.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                try? handle.close()
+                self?.drop(conn)
+                return
+            }
+            self?.sendFileChunk(conn, handle: handle, remaining: remaining - Int64(chunk.count))
+        })
     }
 
     private func respond(_ conn: NWConnection, status: String, type: String, body: Data) {
@@ -1015,26 +1281,60 @@ final class CameraServer: NSObject, ObservableObject {
           #toast{position:absolute;left:16px;right:16px;bottom:14px;background:rgba(240,68,56,.94);color:#fff;font-size:12.5px;padding:10px 14px;border-radius:12px;opacity:0;transform:translateY(8px);transition:opacity .2s,transform .2s;pointer-events:none;text-align:center}
           #toast.show{opacity:1;transform:none}
           footer{padding:10px 16px;padding-bottom:max(12px,env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:10px;background:#0E1218}
-          #dock{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+          #dock{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
           .ctl{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;height:62px;border-radius:15px;border:1px solid rgba(255,255,255,.06);background:#1C2027;color:#F2F4F7;font-family:inherit;cursor:pointer;padding:0;transition:background .15s,border-color .15s,transform .1s}
           .ctl svg{width:20px;height:20px}
-          .ctl .lbl{font-size:12px;font-weight:600;line-height:1.1}
-          .ctl .val{font-size:10px;color:#8A929E;line-height:1.1}
+          .ctl .lbl{font-size:12px;font-weight:600;line-height:1.1;white-space:nowrap}
+          .ctl .val{font-size:10px;color:#8A929E;line-height:1.1;white-space:nowrap}
           .ctl.active{background:rgba(45,212,191,.14);border-color:rgba(45,212,191,.38);color:#5EEAD4}
           .ctl.active .val{color:#8FD9CF}
           .ctl:active{transform:scale(.97)}
+          .ctl.rec .ic-stop{display:none}
+          .ctl.rec.on{background:rgba(240,68,56,.16);border-color:rgba(240,68,56,.5);color:#FF8A80}
+          .ctl.rec.on .ic-rec{display:none}
+          .ctl.rec.on .ic-stop{display:block}
+          .ctl.rec.on .val{color:#FFB4AB}
+          @keyframes recpulse{0%,100%{opacity:1}50%{opacity:.4}}
+          #recBadge{position:absolute;top:12px;left:12px;display:none;align-items:center;gap:7px;padding:7px 11px;border-radius:999px;background:rgba(10,12,16,.72);border:1px solid rgba(240,68,56,.55);color:#FFD5D0;font:600 11.5px/1 ui-monospace,SFMono-Regular,Menlo,monospace;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);pointer-events:none}
+          #recBadge.show{display:flex}
+          #recBadge .rdot{width:8px;height:8px;border-radius:50%;background:#FF5A4E;animation:recpulse 1.4s ease-in-out infinite}
           #row{display:flex;gap:8px;align-items:center}
-          .zoom{display:flex;align-items:center;gap:2px;background:#1C2027;border-radius:13px;height:44px;padding:0 4px;border:1px solid rgba(255,255,255,.06);flex:1;justify-content:space-between}
-          .zoom button{width:44px;height:36px;border-radius:10px;border:0;background:transparent;color:#F2F4F7;font-size:19px;font-weight:600;cursor:pointer;font-family:inherit}
-          .zoom button:disabled{color:#4A525E;cursor:default}
-          .zoom span{min-width:48px;text-align:center;font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#F2F4F7}
+          .zoombar{display:flex;align-items:center;gap:9px;height:44px;padding:0 12px;border-radius:13px;border:1px solid rgba(255,255,255,.06);background:#1C2027;transition:opacity .15s}
+          .zoombar.off{opacity:.5}
+          .zend{font:600 11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#8A929E;flex:none}
+          .znow{min-width:46px;text-align:center;font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#5EEAD4;background:rgba(45,212,191,.12);border-radius:8px;padding:6px 5px;flex:none}
+          .zoombar input[type=range]{-webkit-appearance:none;appearance:none;flex:1;min-width:0;height:30px;margin:0;background:transparent;cursor:pointer;touch-action:pan-y}
+          .zoombar input[type=range]:focus{outline:none}
+          .zoombar input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:linear-gradient(to right,#2DD4BF var(--fill,0%),#2E3540 var(--fill,0%))}
+          .zoombar input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;margin-top:-9px;border-radius:50%;background:#F2F4F7;border:3px solid #0FB5A5;box-shadow:0 2px 8px rgba(0,0,0,.45)}
+          .zoombar input[type=range]::-moz-range-track{height:4px;border-radius:2px;background:#2E3540}
+          .zoombar input[type=range]::-moz-range-progress{height:4px;border-radius:2px;background:#2DD4BF}
+          .zoombar input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:#F2F4F7;border:3px solid #0FB5A5}
+          .zoombar input[type=range]:disabled{cursor:default}
           .btn{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;height:44px;padding:0 10px;border-radius:13px;font-size:13px;font-weight:600;text-decoration:none;border:0;cursor:pointer;background:#1C2027;color:#F2F4F7;font-family:inherit;transition:transform .1s}
           .btn svg{width:16px;height:16px}
           .btn:active{transform:scale(.97)}
+          #sheet{position:fixed;inset:0;z-index:30;display:none;align-items:flex-end;justify-content:center;background:rgba(3,6,10,.62);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
+          #sheet.show{display:flex}
+          .sheet-card{width:100%;max-width:520px;max-height:72vh;display:flex;flex-direction:column;background:#141A21;border:1px solid rgba(255,255,255,.08);border-radius:22px 22px 0 0;padding-bottom:env(safe-area-inset-bottom)}
+          .sheet-head{display:flex;align-items:center;justify-content:space-between;padding:16px 18px 10px}
+          .sheet-head b{font-size:15px;font-weight:700}
+          .sheet-close{border:0;background:transparent;color:#5EEAD4;font-size:13px;font-weight:600;font-family:inherit;cursor:pointer;padding:8px 4px}
+          .reclist{overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 14px 16px;display:flex;flex-direction:column;gap:8px}
+          .rec-item{display:flex;align-items:center;gap:10px;padding:10px;background:#1C2027;border:1px solid rgba(255,255,255,.05);border-radius:14px}
+          .rec-ic{width:38px;height:38px;border-radius:11px;background:rgba(45,212,191,.12);color:#5EEAD4;display:flex;align-items:center;justify-content:center;flex:none}
+          .rec-ic svg{width:17px;height:17px}
+          .rec-meta{min-width:0;flex:1}
+          .rec-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .rec-sub{font-size:11px;color:#8A929E;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .rec-dl{flex:none;height:36px;padding:0 14px;border-radius:10px;background:rgba(45,212,191,.14);color:#5EEAD4;font-size:12.5px;font-weight:700;text-decoration:none;display:flex;align-items:center}
+          .rec-empty{padding:28px 16px 36px;text-align:center;color:#8A929E;font-size:12.5px;line-height:1.7}
           @media (min-width:720px){
             body{align-items:center}
             body>*{width:100%;max-width:720px}
             footer{background:transparent}
+            #sheet{align-items:center}
+            .sheet-card{border-radius:20px;padding-bottom:0;max-height:70vh}
           }
         </style>
         </head>
@@ -1045,6 +1345,9 @@ final class CameraServer: NSObject, ObservableObject {
             <div class="title">守望 Cam · \(safeName)</div>
             <div class="sub" id="state">正在连接画面…</div>
           </div>
+          <button class="icon-btn" id="recsBtn" title="录像文件" aria-label="录像文件">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 5v14"/><path d="M11 9.5l4.5 2.5-4.5 2.5z" fill="currentColor" stroke="none"/></svg>
+          </button>
           <button class="icon-btn" id="re" title="重新连接" aria-label="重新连接">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
           </button>
@@ -1053,6 +1356,7 @@ final class CameraServer: NSObject, ObservableObject {
         <div id="stage">
           <img id="v" alt="实时画面">
           <div id="hint">正在获取实时画面…</div>
+          <div id="recBadge"><span class="rdot"></span><span>REC</span><span id="recTime">00:00</span></div>
           <div id="off">
             <div class="ic">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 16v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/><path d="M10.5 5H14a2 2 0 0 1 2 2v3.5l4-2.5v8l-4-2.5"/><path d="M2 2l20 20"/></svg>
@@ -1064,6 +1368,12 @@ final class CameraServer: NSObject, ObservableObject {
           <div id="toast"></div>
         </div>
         <footer>
+          <div class="zoombar off" id="zoombar">
+            <span class="zend" id="zmin">1×</span>
+            <input type="range" id="zslider" min="1" max="5" step="0.1" value="1" aria-label="变焦">
+            <span class="zend" id="zmax">5×</span>
+            <span class="znow" id="zval">1.0×</span>
+          </div>
           <div id="dock">
             <button class="ctl" id="flip">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
@@ -1077,13 +1387,13 @@ final class CameraServer: NSObject, ObservableObject {
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg>
               <span class="lbl">麦克风</span><span class="val">已关闭</span>
             </button>
+            <button class="ctl rec" id="rec">
+              <svg class="ic-rec" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="6.5" fill="currentColor" stroke="none"/></svg>
+              <svg class="ic-stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="7" y="7" width="10" height="10" rx="2.2" fill="currentColor" stroke="none"/></svg>
+              <span class="lbl" id="recLbl">开始录像</span><span class="val" id="recVal">未录像</span>
+            </button>
           </div>
           <div id="row">
-            <div class="zoom">
-              <button id="zo" aria-label="缩小">−</button>
-              <span id="zval">1.0×</span>
-              <button id="zi" aria-label="放大">＋</button>
-            </div>
             <a class="btn" id="snap" href="/snapshot.jpg" download="watchcam.jpg">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a2 2 0 0 1 2-2h2.5l1.2-1.8A1 1 0 0 1 9.5 4h5a1 1 0 0 1 .8.4L16.5 6H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.2"/></svg>
               截图
@@ -1094,6 +1404,12 @@ final class CameraServer: NSObject, ObservableObject {
             </button>
           </div>
         </footer>
+        <div id="sheet">
+          <div class="sheet-card">
+            <div class="sheet-head"><b>录像文件</b><button class="sheet-close" id="sheetClose">完成</button></div>
+            <div class="reclist" id="recList"></div>
+          </div>
+        </div>
         <script>
         (function () {
           var v = document.getElementById('v');
@@ -1108,9 +1424,19 @@ final class CameraServer: NSObject, ObservableObject {
           var flipBtn = document.getElementById('flip');
           var camBtn = document.getElementById('cam');
           var micBtn = document.getElementById('mic');
-          var zoBtn = document.getElementById('zo');
-          var ziBtn = document.getElementById('zi');
+          var zSlider = document.getElementById('zslider');
           var zval = document.getElementById('zval');
+          var zmaxEl = document.getElementById('zmax');
+          var zoombar = document.getElementById('zoombar');
+          var recBtn = document.getElementById('rec');
+          var recLbl = document.getElementById('recLbl');
+          var recVal = document.getElementById('recVal');
+          var recBadge = document.getElementById('recBadge');
+          var recTime = document.getElementById('recTime');
+          var recsBtn = document.getElementById('recsBtn');
+          var sheet = document.getElementById('sheet');
+          var recList = document.getElementById('recList');
+          var sheetClose = document.getElementById('sheetClose');
           var toast = document.getElementById('toast');
           var reBtn = document.getElementById('re');
           // 每个页面实例一个 cid：/stream、/audio 带上，/state 轮询刷新心跳；
@@ -1133,9 +1459,12 @@ final class CameraServer: NSObject, ObservableObject {
           var connectTimer = null;
           var toastTimer = null;
           var lastErr = '';
+          var lastRecErr = '';
           var wantMic = false;
           var wasStopped = false;
-          var st = { monitoring: true, cameraOn: false, micOn: false, front: false, zoom: 1, maxZoom: 5, viewers: 0, micError: '' };
+          var recBusy = false;
+          var lastRec = false;
+          var st = { monitoring: true, cameraOn: false, micOn: false, front: false, zoom: 1, maxZoom: 5, viewers: 0, micError: '', recording: false, recSeconds: 0, recError: '' };
 
           function showToast(msg) {
             toast.textContent = msg;
@@ -1148,6 +1477,66 @@ final class CameraServer: NSObject, ObservableObject {
             var el = btn.querySelector('.val');
             if (el) { el.textContent = text; }
           }
+
+          function fmtClock(sec) {
+            sec = Math.max(0, Math.floor(sec || 0));
+            var m = Math.floor(sec / 60);
+            var s = sec % 60;
+            return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+          }
+
+          // ---- 变焦滑动条：拖动时按 90ms 节流发送，松手补发最终值 ----
+          var zoomActive = false;
+          var zoomPending = null;
+          var zoomTimer = null;
+          var zoomLastSent = 0;
+
+          function zoomFill(v) {
+            var max = Number(zSlider.max) || 5;
+            var pct = Math.max(0, Math.min(100, (v - 1) / Math.max(0.01, max - 1) * 100));
+            zSlider.style.setProperty('--fill', pct.toFixed(1) + '%');
+          }
+
+          function flushZoom() {
+            zoomTimer = null;
+            if (zoomPending == null) { return; }
+            var value = zoomPending;
+            zoomPending = null;
+            zoomLastSent = Date.now();
+            control('action=zoom&value=' + value.toFixed(2));
+          }
+
+          function sendZoom(value) {
+            zoomPending = value;
+            if (zoomTimer) { return; }
+            var wait = Math.max(0, 90 - (Date.now() - zoomLastSent));
+            zoomTimer = setTimeout(flushZoom, wait);
+          }
+
+          function setZoomUI(v) {
+            var max = Number(zSlider.max) || 5;
+            var clamped = Math.max(1, Math.min(max, Number(v) || 1));
+            zSlider.value = String(clamped);
+            zval.textContent = clamped.toFixed(1) + '×';
+            zoomFill(clamped);
+          }
+
+          zSlider.addEventListener('input', function () {
+            zoomActive = true;
+            var v = Number(zSlider.value);
+            zval.textContent = v.toFixed(1) + '×';
+            zoomFill(v);
+            sendZoom(v);
+          });
+          function endZoom() {
+            if (!zoomActive) { return; }
+            zoomActive = false;
+            sendZoom(Number(zSlider.value));
+          }
+          zSlider.addEventListener('change', endZoom);
+          zSlider.addEventListener('pointerup', endZoom);
+          zSlider.addEventListener('touchend', endZoom);
+          zSlider.addEventListener('pointercancel', endZoom);
 
           // ---- 麦克风：16kHz 单声道 PCM，用 Web Audio 排程播放 ----
           var audioCtx = null;
@@ -1231,6 +1620,13 @@ final class CameraServer: NSObject, ObservableObject {
               offText.textContent = '等待手机重新开始监控…';
               offBtn.style.display = 'none';
               stopAudio();
+              recBadge.className = '';
+              lastRec = false;
+              recBtn.className = 'ctl rec';
+              recLbl.textContent = '开始录像';
+              recVal.textContent = '未录像';
+              zSlider.disabled = true;
+              zoombar.className = 'zoombar off';
               return;
             }
             if (wasStopped) {
@@ -1248,12 +1644,31 @@ final class CameraServer: NSObject, ObservableObject {
             }
             if (!s.micError) { lastErr = ''; }
 
+            if (s.recError && s.recError !== lastRecErr) {
+              lastRecErr = s.recError;
+              showToast(s.recError);
+            }
+            if (!s.recError) { lastRecErr = ''; }
+
+            var rec = !!s.recording;
+            if (rec) {
+              recBadge.className = 'show';
+              recTime.textContent = fmtClock(s.recSeconds);
+            } else {
+              recBadge.className = '';
+              if (lastRec) { showToast('录像已保存到手机 · 点右上角查看'); }
+            }
+            lastRec = rec;
+            recBtn.className = 'ctl rec' + (rec ? ' on' : '');
+            recLbl.textContent = rec ? '停止录像' : '开始录像';
+            recVal.textContent = rec ? fmtClock(s.recSeconds) : (s.cameraOn ? '未录像' : '摄像头关闭');
+
             if (s.cameraOn) {
               off.className = '';
               dot.className = connected ? 'dot' : 'dot off';
               if (connected) {
                 hint.style.display = 'none';
-                stateEl.textContent = '实时画面 · ' + (s.front ? '前置' : '后置') + ' · ' + Number(s.zoom).toFixed(1) + '×';
+                stateEl.textContent = '实时画面 · ' + (s.front ? '前置' : '后置') + ' · ' + Number(s.zoom).toFixed(1) + '×' + (rec ? ' · 录像中' : '');
               }
             } else {
               off.className = 'show';
@@ -1269,9 +1684,15 @@ final class CameraServer: NSObject, ObservableObject {
             if (s.micOn) { wantMic = false; }
             setVal(micBtn, s.micOn ? '监听中' : (wantMic ? '等待授权…' : '已关闭'));
             micBtn.className = s.micOn ? 'ctl active' : 'ctl';
-            zval.textContent = Number(s.zoom).toFixed(1) + '×';
-            zoBtn.disabled = !s.cameraOn || s.zoom <= 1.01;
-            ziBtn.disabled = !s.cameraOn || s.zoom >= s.maxZoom - 0.01;
+
+            var maxZoom = Number(s.maxZoom) || 5;
+            zSlider.max = String(maxZoom);
+            zmaxEl.textContent = maxZoom.toFixed(0) + '×';
+            zSlider.disabled = !s.cameraOn;
+            zoombar.className = s.cameraOn ? 'zoombar' : 'zoombar off';
+            if (!zoomActive && !zoomTimer && zoomPending == null && Date.now() - zoomLastSent > 350) {
+              setZoomUI(s.zoom);
+            }
 
             if (s.micOn) {
               if (!audioCtx) { startAudio(); }
@@ -1325,8 +1746,68 @@ final class CameraServer: NSObject, ObservableObject {
           flipBtn.onclick = function () { control('action=flip'); };
           camBtn.onclick = function () { control('action=camera&on=' + (st.cameraOn ? '0' : '1')); };
           offBtn.onclick = function () { control('action=camera&on=1'); };
-          zoBtn.onclick = function () { control('action=zoom&value=' + Math.max(1, st.zoom - 0.5).toFixed(2)); };
-          ziBtn.onclick = function () { control('action=zoom&value=' + Math.min(st.maxZoom, st.zoom + 0.5).toFixed(2)); };
+          recBtn.onclick = function () {
+            if (recBusy) { return; }
+            recBusy = true;
+            var want = !st.recording;
+            control('action=record&on=' + (want ? '1' : '0')).then(function () { recBusy = false; });
+          };
+
+          // ---- 录像文件列表（手机端录制，网页端下载） ----
+          function escapeHtml(s) {
+            return String(s).replace(/[&<>"']/g, function (c) {
+              return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+            });
+          }
+
+          function fmtSize(n) {
+            n = Number(n) || 0;
+            if (n >= 1048576) { return (n / 1048576).toFixed(1) + ' MB'; }
+            if (n >= 1024) { return Math.round(n / 1024) + ' KB'; }
+            return n + ' B';
+          }
+
+          function fmtTime(epoch) {
+            var d = new Date((Number(epoch) || 0) * 1000);
+            function p(x) { return (x < 10 ? '0' : '') + x; }
+            return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+          }
+
+          function renderRecs(items) {
+            if (!items || !items.length) {
+              recList.innerHTML = '<div class="rec-empty">还没有录像<br>回到监控画面，点击底部「开始录像」</div>';
+              return;
+            }
+            var html = '';
+            for (var i = 0; i < items.length; i++) {
+              var it = items[i];
+              var name = String(it.name || '');
+              var href = '/recording?name=' + encodeURIComponent(name);
+              html += '<div class="rec-item">'
+                + '<div class="rec-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 5v14"/><path d="M11 9.5l4.5 2.5-4.5 2.5z" fill="currentColor" stroke="none"/></svg></div>'
+                + '<div class="rec-meta"><div class="rec-name">' + fmtTime(it.mtime) + '</div><div class="rec-sub">' + fmtSize(it.size) + ' · ' + escapeHtml(name) + '</div></div>'
+                + '<a class="rec-dl" href="' + href + '" download="' + escapeHtml(name) + '">下载</a>'
+                + '</div>';
+            }
+            recList.innerHTML = html;
+          }
+
+          function loadRecs() {
+            recList.innerHTML = '<div class="rec-empty">正在读取…</div>';
+            fetch('/recordings?t=' + Date.now(), { cache: 'no-store' })
+              .then(function (r) { return r.json(); })
+              .then(function (j) { renderRecs(j.items || []); })
+              .catch(function () { recList.innerHTML = '<div class="rec-empty">读取失败，请检查连接</div>'; });
+          }
+
+          function openRecs() {
+            sheet.className = 'show';
+            loadRecs();
+          }
+
+          recsBtn.onclick = openRecs;
+          sheetClose.onclick = function () { sheet.className = ''; };
+          sheet.onclick = function (e) { if (e.target === sheet) { sheet.className = ''; } };
           micBtn.onclick = function () {
             if (st.micOn) {
               wantMic = false;
@@ -1440,6 +1921,10 @@ extension CameraServer: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
     }
 
     private func handleVideo(_ sampleBuffer: CMSampleBuffer) {
+        // 录像按采集帧率写入（不受网页推流 8fps 的节流影响）
+        if recorder.isRecording {
+            recorder.appendVideo(sampleBuffer)
+        }
         let now = Date()
         guard now.timeIntervalSince(lastBroadcast) >= 0.12 else { return }
         lastBroadcast = now
@@ -1466,6 +1951,9 @@ extension CameraServer: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
     /// iOS 上 `AVCaptureAudioDataOutput.audioSettings` 不可用，这里把采集到的原始音频
     /// 通过 `AVAudioConverter` 转成 16kHz / 单声道 / Int16 PCM 后推给网页端。
     private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
+        if recorder.isRecording {
+            recorder.appendAudio(sampleBuffer)
+        }
         guard let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc),
               let inFormat = AVAudioFormat(streamDescription: asbd) else { return }

@@ -38,9 +38,12 @@ struct RootView: View {
             browser.start()
         }
         .onChange(of: scenePhase) { phase in
-            // 切到后台或锁屏时恢复亮度，避免回到桌面时屏幕还是黑的
+            // 切到后台或锁屏时恢复亮度，避免回到桌面时屏幕还是黑的；同时结束录像，保证文件完整
             if phase != .active {
                 dimmer.wake()
+                if server.recording {
+                    server.stopRecording()
+                }
             }
         }
         .onChange(of: server.isMonitoring) { monitoring in

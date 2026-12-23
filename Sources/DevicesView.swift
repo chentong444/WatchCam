@@ -17,6 +17,7 @@ struct DevicesView: View {
     @State private var watching: WatchTarget?
     @State private var alertText: String?
     @State private var copied = false
+    @State private var showRecordings = false
 
     var body: some View {
         ZStack {
@@ -47,6 +48,10 @@ struct DevicesView: View {
                         webAccessCard
                     }
 
+                    if server.isMonitoring || server.recording || !server.recordings.isEmpty {
+                        recordingsCard
+                    }
+
                     HStack {
                         Text("附近设备")
                             .font(.system(size: 13, weight: .semibold))
@@ -75,6 +80,10 @@ struct DevicesView: View {
         }
         .sheet(item: $watching) { target in
             WatchPlayerView(deviceName: target.name, url: target.url)
+        }
+        .sheet(isPresented: $showRecordings) {
+            RecordingsView()
+                .environmentObject(server)
         }
         .alert(
             "无法连接",
@@ -260,8 +269,11 @@ struct DevicesView: View {
                 .clipped()
 
                 VStack(spacing: 0) {
-                    HStack {
+                    HStack(spacing: 6) {
                         captureBadge
+                        if server.recording {
+                            recordingBadge
+                        }
                         Spacer()
                         Text(server.cameraOn
                              ? "\(server.clients) 台观看 · \(server.fps) fps"
@@ -303,10 +315,10 @@ struct DevicesView: View {
 
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(server.cameraOn ? "正在监控中" : (server.micOn ? "麦克风监听中" : "摄像头已关闭"))
+                    Text(server.recording ? "正在监控 · 录像中" : (server.cameraOn ? "正在监控中" : (server.micOn ? "麦克风监听中" : "摄像头已关闭")))
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.wcText)
-                    Text("局域网网页可观看")
+                    Text(server.recording ? "录像保存在本机 · 可回看或分享" : "局域网网页可观看")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Color.wcText3)
                         .lineLimit(1)
@@ -350,9 +362,9 @@ struct DevicesView: View {
     private var captureBadge: some View {
         HStack(spacing: 5) {
             Circle()
-                .fill(server.cameraOn ? Color.wcRec : Color.wcAccent)
+                .fill(server.cameraOn ? Color.wcLive : Color.wcAccent)
                 .frame(width: 7, height: 7)
-            Text(server.cameraOn ? "REC" : (server.micOn ? "MIC" : "IDLE"))
+            Text(server.cameraOn ? "LIVE" : (server.micOn ? "MIC" : "IDLE"))
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundStyle(.white)
             if let started = server.captureStartedAt {
@@ -367,6 +379,135 @@ struct DevicesView: View {
         .padding(.vertical, 6)
         .background(Color.black.opacity(0.55))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private var recordingBadge: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(Color.white)
+                .frame(width: 6, height: 6)
+            Text("REC")
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+            if let started = server.recordingStartedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(Self.elapsed(from: started, to: context.date))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(Color.wcRec.opacity(0.88))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    // MARK: - 录像
+
+    private var recordingsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "record.circle")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.wcRec)
+                Text("录像")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.wcText)
+                Spacer()
+                if !server.recordings.isEmpty {
+                    Button {
+                        showRecordings = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("全部 \(server.recordings.count) 个")
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.wcAccentInk)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if server.recording {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(Color.wcRec)
+                        .frame(width: 8, height: 8)
+                    Text("正在录像")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color.wcText)
+                    if let started = server.recordingStartedAt {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(Self.elapsed(from: started, to: context.date))
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Color.wcText2)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    Button {
+                        server.stopRecording()
+                    } label: {
+                        Text("停止")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(height: 34)
+                            .padding(.horizontal, 14)
+                            .background(Color.wcRec)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(12)
+                .background(Color.wcRec.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            if let latest = server.recordings.first {
+                Button {
+                    showRecordings = true
+                } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.wcSurface2)
+                            Image(systemName: "film")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Color.wcAccentInk)
+                        }
+                        .frame(width: 42, height: 42)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(latest.displayName)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Color.wcText)
+                            Text("\(latest.durationText) · \(latest.sizeText)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Color.wcText3)
+                        }
+                        Spacer(minLength: 6)
+                        Image(systemName: "play.circle.fill")
+                            .font(.system(size: 24))
+                            .foregroundStyle(Color.wcAccentInk)
+                    }
+                    .padding(10)
+                    .background(Color.wcSurface2.opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else if !server.recording {
+                Text(server.isMonitoring
+                     ? "在网页端点击「开始录像」，视频会保存在手机里，可随时回看或分享。"
+                     : "开始监控后，可在网页端点击「开始录像」。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.wcText2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .wcCard(radius: 20)
     }
 
     // MARK: - 局域网网页访问
@@ -405,7 +546,7 @@ struct DevicesView: View {
                             .foregroundStyle(Color.wcText)
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
-                        Text("同一 Wi-Fi 下的电脑或手机，用浏览器打开这个地址，或扫左侧二维码，就能看实时画面，并可切换前后镜头、缩放、开关摄像头与麦克风。")
+                        Text("同一 Wi-Fi 下的电脑或手机，用浏览器打开这个地址，或扫左侧二维码，就能看实时画面，并可切换前后镜头、变焦、开关摄像头与麦克风，以及开始/结束录像。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(Color.wcText2)
                             .fixedSize(horizontal: false, vertical: true)
