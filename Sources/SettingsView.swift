@@ -67,7 +67,7 @@ struct SettingsView: View {
                     VStack(spacing: 0) {
                         infoRow("应用", value: "守望 Cam")
                         divider
-                        infoRow("版本", value: "1.0.2 (3)")
+                        infoRow("版本", value: "1.0.3 (4)")
                         divider
                         infoRow("设备名称", value: UIDevice.current.name)
                     }

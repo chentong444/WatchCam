@@ -13,6 +13,7 @@ struct WatchTarget: Identifiable {
 struct DevicesView: View {
     @EnvironmentObject private var server: CameraServer
     @EnvironmentObject private var browser: DeviceBrowser
+    @EnvironmentObject private var dimmer: ScreenDimmer
     @State private var watching: WatchTarget?
     @State private var alertText: String?
     @State private var copied = false
@@ -212,7 +213,7 @@ struct DevicesView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 6)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if let started = server.startedAt {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text("已待机 \(Self.elapsed(from: started, to: context.date))")
@@ -221,6 +222,7 @@ struct DevicesView: View {
                     }
                 }
                 Spacer(minLength: 8)
+                sleepButton(dark: true)
                 Button {
                     server.stop()
                 } label: {
@@ -299,17 +301,18 @@ struct DevicesView: View {
                     .stroke(Color.wcLine, lineWidth: 1)
             )
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(server.cameraOn ? "正在监控中" : (server.micOn ? "麦克风监听中" : "摄像头已关闭"))
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.wcText)
-                    Text("同一 Wi-Fi 下用浏览器打开下方地址即可观看")
+                    Text("局域网网页可观看")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Color.wcText3)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
+                sleepButton(dark: false)
                 Button {
                     server.stop()
                 } label: {
@@ -317,7 +320,7 @@ struct DevicesView: View {
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(height: 44)
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 16)
                         .background(Color.wcRec)
                         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                 }
@@ -474,6 +477,30 @@ struct DevicesView: View {
     }
 
     // MARK: - 通用部件
+
+    /// 息屏按钮：深色卡片上用半透明白底，浅色页面上用白底描边。
+    private func sleepButton(dark: Bool) -> some View {
+        Button {
+            dimmer.sleep()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "moon.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("息屏")
+                    .font(.system(size: 14, weight: .bold))
+            }
+            .foregroundStyle(dark ? Color.white : Color.wcText)
+            .frame(height: 44)
+            .padding(.horizontal, 14)
+            .background(dark ? AnyShapeStyle(Color.white.opacity(0.12)) : AnyShapeStyle(Color.wcSurface))
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(dark ? Color.white.opacity(0.14) : Color.wcLine, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
 
     private func heroShell<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         ZStack {

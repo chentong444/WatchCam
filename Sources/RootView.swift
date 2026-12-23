@@ -4,23 +4,49 @@ import SwiftUI
 struct RootView: View {
     @StateObject private var server = CameraServer()
     @StateObject private var browser = DeviceBrowser()
+    @StateObject private var dimmer = ScreenDimmer()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        TabView {
-            DevicesView()
-                .tabItem { Label("设备", systemImage: "video") }
-            WatchView()
-                .tabItem { Label("观看", systemImage: "eye") }
-            EventsView()
-                .tabItem { Label("事件", systemImage: "bell") }
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "slider.horizontal.3") }
+        ZStack {
+            TabView {
+                DevicesView()
+                    .tabItem { Label("设备", systemImage: "video") }
+                WatchView()
+                    .tabItem { Label("观看", systemImage: "eye") }
+                EventsView()
+                    .tabItem { Label("事件", systemImage: "bell") }
+                SettingsView()
+                    .tabItem { Label("设置", systemImage: "slider.horizontal.3") }
+            }
+            .tint(Color.wcAccentInk)
+            .environmentObject(server)
+            .environmentObject(browser)
+            .environmentObject(dimmer)
+
+            if dimmer.isOff {
+                ScreenOffOverlay(showHint: dimmer.showHint) {
+                    dimmer.wake()
+                }
+                .transition(.opacity)
+                .zIndex(10)
+            }
         }
-        .tint(Color.wcAccentInk)
-        .environmentObject(server)
-        .environmentObject(browser)
+        .statusBarHidden(dimmer.isOff)
+        .persistentSystemOverlays(dimmer.isOff ? .hidden : .automatic)
         .onAppear {
             browser.start()
+        }
+        .onChange(of: scenePhase) { phase in
+            // 切到后台或锁屏时恢复亮度，避免回到桌面时屏幕还是黑的
+            if phase != .active {
+                dimmer.wake()
+            }
+        }
+        .onChange(of: server.isMonitoring) { monitoring in
+            if !monitoring {
+                dimmer.wake()
+            }
         }
     }
 }
