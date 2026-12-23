@@ -21,13 +21,14 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 守望 Cam
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "2"
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         NSCameraUsageDescription: 用于把旧手机变成监控摄像头，采集实时画面。
+        NSMicrophoneUsageDescription: 观看端开启麦克风时，用于采集现场声音（默认关闭）。
         NSLocalNetworkUsageDescription: 用于在同一 Wi-Fi 下与观看端直连，画面不经过云端。
         NSBonjourServices:
           - _watchcam._tcp

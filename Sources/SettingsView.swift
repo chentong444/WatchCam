@@ -67,7 +67,7 @@ struct SettingsView: View {
                     VStack(spacing: 0) {
                         infoRow("应用", value: "守望 Cam")
                         divider
-                        infoRow("版本", value: "1.0.0 (1)")
+                        infoRow("版本", value: "1.0.1 (2)")
                         divider
                         infoRow("设备名称", value: UIDevice.current.name)
                     }
@@ -88,8 +88,8 @@ struct SettingsView: View {
 
     private var statusText: String {
         switch server.state {
-        case .running: return "监控中"
-        case .starting: return "启动中"
+        case .running: return server.cameraOn ? "监控中" : "仅麦克风"
+        case .standby: return "待机 · 有人观看才开相机"
         case .denied: return "未授权相机"
         case .failed: return "启动失败"
         case .idle: return "未运行"

@@ -1,5 +1,6 @@
 ﻿import AVFoundation
 import Combine
+import CoreMedia
 import Network
 import UIKit
 
@@ -11,13 +12,19 @@ struct MotionEvent: Identifiable {
 
 enum CameraState: Equatable {
     case idle
-    case starting
+    /// 监听中，摄像头待机（无人观看，或观看端关闭了摄像头）
+    case standby
+    /// 正在采集（摄像头或麦克风）
     case running
     case denied
     case failed(String)
 }
 
 /// 把本机摄像头变成局域网内的 MJPEG 流，并通过 Bonjour 广播为 `_watchcam._tcp`。
+///
+/// 省电策略：`start()` 只启动监听，摄像头保持休眠；观看端连上 `/stream` 后才按需开启，
+/// 最后一个观看端离开 1.2 秒后自动释放摄像头。观看端可通过 `/control` 切换镜头、变焦、
+/// 开关摄像头与麦克风（麦克风默认关闭）。
 final class CameraServer: NSObject, ObservableObject {
     @Published var state: CameraState = .idle
     @Published var clients: Int = 0
@@ -25,22 +32,54 @@ final class CameraServer: NSObject, ObservableObject {
     @Published var events: [MotionEvent] = []
     @Published var motionEnabled: Bool = true
     @Published var quality: Int = 1
+    /// 开始监控（进入待机）的时间
     @Published var startedAt: Date?
+    /// 本次实际开启采集的时间（REC 计时）
+    @Published var captureStartedAt: Date?
     @Published var lastError: String?
     /// 局域网网页访问端口（首选 8080，被占用时退回系统分配）
     @Published var port: UInt16 = 0
     /// 本机 Wi-Fi 地址，用于拼出 `http://<ip>:<port>/`
     @Published var localIP: String?
+    /// 摄像头是否正在采集
+    @Published var cameraOn: Bool = false
+    /// 当前是否使用前置摄像头
+    @Published var usingFront: Bool = false
+    /// 当前变焦倍数与上限
+    @Published var zoom: CGFloat = 1.0
+    @Published var maxZoom: CGFloat = 5.0
+    /// 麦克风是否正在采集（默认关闭，由观看端开启）
+    @Published var micOn: Bool = false
+    /// 麦克风权限等错误提示
+    @Published var micError: String?
 
     let session = AVCaptureSession()
 
+    var isMonitoring: Bool { state == .standby || state == .running }
+
     private let sessionQueue = DispatchQueue(label: "watchcam.session")
     private let frameQueue = DispatchQueue(label: "watchcam.frames")
+    private let audioQueue = DispatchQueue(label: "watchcam.audio")
     private let netQueue = DispatchQueue(label: "watchcam.net")
 
     private var listener: NWListener?
     private var pending: [ObjectIdentifier: NWConnection] = [:]
     private var clientsMap: [ObjectIdentifier: NWConnection] = [:]
+    private var audioClients: [ObjectIdentifier: NWConnection] = [:]
+
+    // sessionQueue 私有状态
+    private var monitoring = false
+    private var viewerPresent = false
+    private var cameraWanted = true
+    private var micWanted = false
+    private var frontDesired = false
+    private var zoomDesired: CGFloat = 1.0
+    private var currentPosition: AVCaptureDevice.Position = .back
+    private var videoInput: AVCaptureDeviceInput?
+    private var audioInput: AVCaptureDeviceInput?
+    private var videoOutput: AVCaptureVideoDataOutput?
+    private var audioOutput: AVCaptureAudioDataOutput?
+    private var viewerLeaveWork: DispatchWorkItem?
 
     private let ciContext = CIContext()
     private var latestJPEG: Data?
@@ -51,7 +90,6 @@ final class CameraServer: NSObject, ObservableObject {
 
     private var fpsWindowStart = Date()
     private var fpsFrames = 0
-    private var outputConfigured = false
 
     // MARK: - 对外控制
 
@@ -77,7 +115,16 @@ final class CameraServer: NSObject, ObservableObject {
 
     func stop() {
         sessionQueue.async { [weak self] in
-            self?.session.stopRunning()
+            guard let self = self else { return }
+            self.monitoring = false
+            self.viewerLeaveWork?.cancel()
+            self.viewerLeaveWork = nil
+            self.viewerPresent = false
+            self.cameraWanted = true
+            self.micWanted = false
+            self.frontDesired = false
+            self.zoomDesired = 1.0
+            self.teardownSession()
         }
         netQueue.async { [weak self] in
             guard let self = self else { return }
@@ -85,13 +132,19 @@ final class CameraServer: NSObject, ObservableObject {
             self.listener = nil
             for (_, conn) in self.clientsMap { conn.cancel() }
             for (_, conn) in self.pending { conn.cancel() }
+            for (_, conn) in self.audioClients { conn.cancel() }
             self.clientsMap.removeAll()
             self.pending.removeAll()
+            self.audioClients.removeAll()
             self.latestJPEG = nil
             DispatchQueue.main.async {
                 self.clients = 0
                 self.fps = 0
                 self.startedAt = nil
+                self.captureStartedAt = nil
+                self.cameraOn = false
+                self.micOn = false
+                self.micError = nil
                 self.port = 0
                 self.localIP = nil
                 self.state = .idle
@@ -112,79 +165,308 @@ final class CameraServer: NSObject, ObservableObject {
             }
             self.session.commitConfiguration()
             self.applyOrientation()
+            self.applyZoom()
         }
     }
 
-    // MARK: - 启动流程
+    // MARK: - 启动流程（只开监听，不开相机）
 
     private func begin() {
-        state = .starting
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
-            do {
-                try self.configureSession()
-            } catch {
-                DispatchQueue.main.async {
-                    self.state = .failed(error.localizedDescription)
-                }
-                return
-            }
-            self.session.startRunning()
-            self.applyOrientation()
-            DispatchQueue.main.async {
-                self.state = .running
-                self.startedAt = Date()
-                UIApplication.shared.isIdleTimerDisabled = true
-            }
-            self.startListener()
+            self.monitoring = true
+            self.viewerPresent = false
+            self.cameraWanted = true
+            self.micWanted = false
+            self.frontDesired = false
+            self.zoomDesired = 1.0
         }
+        DispatchQueue.main.async {
+            self.state = .standby
+            self.startedAt = Date()
+            self.captureStartedAt = nil
+            self.cameraOn = false
+            self.micOn = false
+            self.lastError = nil
+            // 待机时也要保持前台亮屏，否则系统会挂起监听
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        startListener()
     }
 
     private func preset(for q: Int) -> AVCaptureSession.Preset {
         return q == 0 ? .hd1280x720 : .hd1920x1080
     }
 
-    private func configureSession() throws {
+    private func cameraDevice(front: Bool) -> AVCaptureDevice? {
+        let position: AVCaptureDevice.Position = front ? .front : .back
+        if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) {
+            return device
+        }
+        let types: [AVCaptureDevice.DeviceType] = [.builtInDualWideCamera, .builtInDualCamera, .builtInTripleCamera]
+        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: position)
+        if let device = discovery.devices.first {
+            return device
+        }
+        return front ? nil : AVCaptureDevice.default(for: .video)
+    }
+
+    // MARK: - 采集会话（全部在 sessionQueue 上执行）
+
+    /// 按当前意愿重建输入/输出：有人观看且需要画面才开摄像头，需要声音才加麦克风。
+    private func rebuildSession() {
+        let wantVideo = viewerPresent && cameraWanted
+        let wantAudio = viewerPresent && micWanted
+        if !wantVideo && !wantAudio {
+            teardownSession()
+            return
+        }
+
         session.beginConfiguration()
         let target = preset(for: quality)
         if session.canSetSessionPreset(target) {
             session.sessionPreset = target
         }
-        for input in session.inputs {
-            session.removeInput(input)
-        }
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-            ?? AVCaptureDevice.default(for: .video) else {
-            session.commitConfiguration()
-            throw NSError(
-                domain: "WatchCam",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "没有可用的摄像头。模拟器不支持摄像头，请使用真机运行。"]
-            )
-        }
-        let input = try AVCaptureDeviceInput(device: device)
-        if session.canAddInput(input) {
-            session.addInput(input)
-        }
-        if !outputConfigured {
-            let output = AVCaptureVideoDataOutput()
-            output.alwaysDiscardsLateVideoFrames = true
-            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-            output.setSampleBufferDelegate(self, queue: frameQueue)
-            if session.canAddOutput(output) {
-                session.addOutput(output)
-                outputConfigured = true
+
+        // ---- 视频输入 ----
+        let desiredPosition: AVCaptureDevice.Position = frontDesired ? .front : .back
+        if wantVideo {
+            if videoInput == nil || currentPosition != desiredPosition {
+                if let old = videoInput {
+                    session.removeInput(old)
+                    videoInput = nil
+                }
+                if let device = cameraDevice(front: frontDesired),
+                   let input = try? AVCaptureDeviceInput(device: device),
+                   session.canAddInput(input) {
+                    session.addInput(input)
+                    videoInput = input
+                    currentPosition = device.position
+                }
+            }
+            if videoOutput == nil {
+                let out = AVCaptureVideoDataOutput()
+                out.alwaysDiscardsLateVideoFrames = true
+                out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                out.setSampleBufferDelegate(self, queue: frameQueue)
+                if session.canAddOutput(out) {
+                    session.addOutput(out)
+                    videoOutput = out
+                }
+            }
+        } else {
+            if let old = videoInput {
+                session.removeInput(old)
+                videoInput = nil
+            }
+            if let out = videoOutput {
+                session.removeOutput(out)
+                videoOutput = nil
             }
         }
+
+        // ---- 音频输入 ----
+        if wantAudio {
+            configureAudioSessionIfNeeded()
+            if audioInput == nil {
+                if let device = AVCaptureDevice.default(for: .audio),
+                   let input = try? AVCaptureDeviceInput(device: device),
+                   session.canAddInput(input) {
+                    session.addInput(input)
+                    audioInput = input
+                }
+            }
+            if audioOutput == nil {
+                let out = AVCaptureAudioDataOutput()
+                out.audioSettings = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: 16000.0,
+                    AVNumberOfChannelsKey: 1,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false
+                ]
+                out.setSampleBufferDelegate(self, queue: audioQueue)
+                if session.canAddOutput(out) {
+                    session.addOutput(out)
+                    audioOutput = out
+                }
+            }
+        } else {
+            if let old = audioInput {
+                session.removeInput(old)
+                audioInput = nil
+            }
+            if let out = audioOutput {
+                session.removeOutput(out)
+                audioOutput = nil
+            }
+        }
+
         session.commitConfiguration()
-        applyOrientation()
+
+        if videoInput != nil || audioInput != nil {
+            if !session.isRunning {
+                session.startRunning()
+            }
+            if videoInput != nil {
+                applyOrientation()
+            }
+            applyZoom()
+        } else if session.isRunning {
+            session.stopRunning()
+        }
+
+        let videoReady = videoInput != nil
+        let audioReady = audioInput != nil
+        let front = currentPosition == .front
+        let maxZ: CGFloat = {
+            if let device = videoInput?.device {
+                return min(device.activeFormat.videoMaxZoomFactor, 5.0)
+            }
+            return 5.0
+        }()
+        let zoomNow = videoReady ? zoomDesired : 1.0
+        let stillMonitoring = monitoring
+
+        DispatchQueue.main.async {
+            self.cameraOn = videoReady
+            self.micOn = audioReady
+            self.usingFront = front
+            self.maxZoom = maxZ
+            self.zoom = zoomNow
+            if audioReady {
+                self.micError = nil
+            }
+            if videoReady || audioReady {
+                if self.captureStartedAt == nil {
+                    self.captureStartedAt = Date()
+                }
+                self.state = .running
+            } else if stillMonitoring {
+                self.captureStartedAt = nil
+                self.fps = 0
+                self.state = .standby
+            }
+        }
+    }
+
+    private func teardownSession() {
+        let wasRunning = session.isRunning
+        session.beginConfiguration()
+        if let old = videoInput {
+            session.removeInput(old)
+            videoInput = nil
+        }
+        if let old = audioInput {
+            session.removeInput(old)
+            audioInput = nil
+        }
+        if let out = videoOutput {
+            session.removeOutput(out)
+            videoOutput = nil
+        }
+        if let out = audioOutput {
+            session.removeOutput(out)
+            audioOutput = nil
+        }
+        session.commitConfiguration()
+        if wasRunning {
+            session.stopRunning()
+        }
+        zoomDesired = 1.0
+        let stillMonitoring = monitoring
+
+        frameQueue.async { [weak self] in
+            self?.prevLuma = nil
+        }
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.closeAudioClients()
+            self.latestJPEG = nil
+        }
+        DispatchQueue.main.async {
+            self.cameraOn = false
+            self.micOn = false
+            self.zoom = 1.0
+            self.fps = 0
+            self.captureStartedAt = nil
+            if stillMonitoring {
+                self.state = .standby
+            }
+        }
+    }
+
+    private func configureAudioSessionIfNeeded() {
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+        try? audioSession.setActive(true)
     }
 
     private func applyOrientation() {
-        if let output = session.outputs.compactMap({ $0 as? AVCaptureVideoDataOutput }).first,
-           let conn = output.connection(with: .video),
-           conn.isVideoOrientationSupported {
+        guard let output = videoOutput,
+              let conn = output.connection(with: .video) else { return }
+        if conn.isVideoOrientationSupported {
             conn.videoOrientation = .portrait
+        }
+        if conn.isVideoMirroringSupported {
+            conn.automaticallyAdjustsVideoMirroring = false
+            conn.isVideoMirrored = currentPosition == .front
+        }
+    }
+
+    private func applyZoom() {
+        guard let device = videoInput?.device else { return }
+        let maxZ = min(device.activeFormat.videoMaxZoomFactor, 5.0)
+        let target = max(1.0, min(zoomDesired, maxZ))
+        do {
+            try device.lockForConfiguration()
+            device.videoZoomFactor = target
+            device.unlockForConfiguration()
+        } catch {
+            return
+        }
+        zoomDesired = target
+        DispatchQueue.main.async {
+            self.zoom = target
+            self.maxZoom = maxZ
+        }
+    }
+
+    // MARK: - 观看端状态切换
+
+    /// 必须在 sessionQueue 上调用
+    private func setViewerPresent(_ present: Bool) {
+        viewerLeaveWork?.cancel()
+        viewerLeaveWork = nil
+        if present {
+            let wasPresent = viewerPresent
+            viewerPresent = true
+            if !wasPresent {
+                cameraWanted = true
+                micWanted = false
+                frontDesired = false
+                zoomDesired = 1.0
+                DispatchQueue.main.async {
+                    self.micError = nil
+                }
+            }
+            rebuildSession()
+        } else {
+            guard viewerPresent else { return }
+            // 留 1.2 秒宽限，避免页面刷新/重连时反复开关相机
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.viewerPresent else { return }
+                self.viewerPresent = false
+                self.cameraWanted = true
+                self.micWanted = false
+                self.frontDesired = false
+                self.zoomDesired = 1.0
+                self.rebuildSession()
+            }
+            viewerLeaveWork = work
+            sessionQueue.asyncAfter(deadline: .now() + 1.2, execute: work)
         }
     }
 
@@ -272,21 +554,35 @@ final class CameraServer: NSObject, ObservableObject {
         }
     }
 
-    /// 浏览器打开 `/` 返回网页，`/stream` 是 MJPEG 流，`/snapshot.jpg` 是单帧截图。
+    /// 浏览器打开 `/` 返回网页，`/stream` 是 MJPEG 流，`/audio` 是 PCM 音频，
+    /// `/snapshot.jpg` 是单帧截图，`/state` 查询状态，`/control` 控制镜头/摄像头/麦克风。
     private func handleRequest(_ conn: NWConnection, data: Data) {
-        let path = CameraServer.path(from: String(decoding: data, as: UTF8.self))
-        switch path {
+        let req = CameraServer.parseRequest(String(decoding: data, as: UTF8.self))
+        switch req.path {
         case "/", "/index.html":
             let html = CameraServer.pageHTML(name: UIDevice.current.name)
             respond(conn, status: "200 OK", type: "text/html; charset=utf-8", body: Data(html.utf8))
         case "/stream", "/mjpeg", "/video":
             let id = ObjectIdentifier(conn)
+            let wasEmpty = clientsMap.isEmpty
             clientsMap[id] = conn
             let count = clientsMap.count
             DispatchQueue.main.async {
                 self.clients = count
             }
+            if wasEmpty {
+                sessionQueue.async { [weak self] in
+                    self?.setViewerPresent(true)
+                }
+            }
             sendHeader(to: conn)
+            watchForClose(conn)
+        case "/audio":
+            let id = ObjectIdentifier(conn)
+            audioClients[id] = conn
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: audio/L16;rate=16000;channels=1\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(header.utf8), completion: .idempotent)
+            watchForClose(conn)
         case "/snapshot.jpg":
             if let jpeg = latestJPEG {
                 respond(conn, status: "200 OK", type: "image/jpeg", body: jpeg)
@@ -294,12 +590,124 @@ final class CameraServer: NSObject, ObservableObject {
                 respond(conn, status: "503 Service Unavailable", type: "text/plain; charset=utf-8",
                         body: Data("画面尚未就绪，请稍后重试。".utf8))
             }
+        case "/state":
+            respond(conn, status: "200 OK", type: "application/json; charset=utf-8", body: stateData())
+        case "/control":
+            handleControl(conn, query: req.query)
         case "/favicon.ico":
             respond(conn, status: "204 No Content", type: "image/x-icon", body: Data())
         default:
             respond(conn, status: "404 Not Found", type: "text/plain; charset=utf-8",
                     body: Data("Not Found".utf8))
         }
+    }
+
+    private func handleControl(_ conn: NWConnection, query: [String: String]) {
+        let action = query["action"] ?? ""
+        switch action {
+        case "flip":
+            sessionQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.frontDesired.toggle()
+                self.zoomDesired = 1.0
+                self.rebuildSession()
+            }
+            respondJSON(conn, ok: true)
+        case "zoom":
+            let value = CGFloat(Double(query["value"] ?? "") ?? 1.0)
+            sessionQueue.async { [weak self] in
+                guard let self = self, self.videoInput != nil else { return }
+                self.zoomDesired = max(1.0, min(value, 5.0))
+                self.applyZoom()
+            }
+            respondJSON(conn, ok: true)
+        case "camera":
+            let on = (query["on"] ?? "1") != "0"
+            sessionQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.cameraWanted = on
+                self.rebuildSession()
+            }
+            respondJSON(conn, ok: true)
+        case "mic":
+            let on = (query["on"] ?? "1") != "0"
+            if on {
+                enableMic(conn: conn)
+            } else {
+                sessionQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.micWanted = false
+                    self.rebuildSession()
+                }
+                respondJSON(conn, ok: true)
+            }
+        default:
+            respondJSON(conn, ok: false, error: "未知操作")
+        }
+    }
+
+    private func enableMic(conn: NWConnection) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            DispatchQueue.main.async {
+                self.micError = nil
+            }
+            sessionQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.micWanted = true
+                self.rebuildSession()
+            }
+            respondJSON(conn, ok: true)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                guard let self = self else { return }
+                if granted {
+                    DispatchQueue.main.async {
+                        self.micError = nil
+                    }
+                    self.sessionQueue.async {
+                        self.micWanted = true
+                        self.rebuildSession()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self.micError = "麦克风权限被拒绝，请在手机「设置 > 守望 Cam」中开启"
+                    }
+                }
+            }
+            respondJSON(conn, ok: true)
+        default:
+            DispatchQueue.main.async {
+                self.micError = "麦克风权限被拒绝，请在手机「设置 > 守望 Cam」中开启"
+            }
+            respondJSON(conn, ok: false, error: "麦克风权限被拒绝")
+        }
+    }
+
+    private func stateData() -> Data {
+        var dict: [String: Any] = [:]
+        DispatchQueue.main.sync {
+            dict = [
+                "cameraOn": self.cameraOn,
+                "micOn": self.micOn,
+                "front": self.usingFront,
+                "zoom": Double(self.zoom),
+                "maxZoom": Double(self.maxZoom),
+                "viewers": self.clients,
+                "fps": self.fps,
+                "micError": self.micError ?? ""
+            ]
+        }
+        return (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{}".utf8)
+    }
+
+    private func respondJSON(_ conn: NWConnection, ok: Bool, error: String? = nil) {
+        var dict: [String: Any] = ["ok": ok]
+        if let error = error {
+            dict["error"] = error
+        }
+        let body = (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{\"ok\":false}".utf8)
+        respond(conn, status: ok ? "200 OK" : "400 Bad Request", type: "application/json; charset=utf-8", body: body)
     }
 
     private func respond(_ conn: NWConnection, status: String, type: String, body: Data) {
@@ -315,16 +723,37 @@ final class CameraServer: NSObject, ObservableObject {
         })
     }
 
-    private static func path(from request: String) -> String {
+    private static func parseRequest(_ request: String) -> (path: String, query: [String: String]) {
         let firstLine = request.components(separatedBy: "\r\n").first ?? request
         let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2 else { return "/" }
-        var p = String(parts[1])
-        if let q = p.firstIndex(of: "?") {
-            p = String(p[..<q])
+        guard parts.count >= 2 else { return ("/", [:]) }
+        var raw = String(parts[1])
+        var query: [String: String] = [:]
+        if let qIndex = raw.firstIndex(of: "?") {
+            let qs = String(raw[raw.index(after: qIndex)...])
+            raw = String(raw[..<qIndex])
+            for pair in qs.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1).map(String.init)
+                if kv.count == 2 {
+                    query[kv[0]] = kv[1].removingPercentEncoding ?? kv[1]
+                } else if kv.count == 1 {
+                    query[kv[0]] = ""
+                }
+            }
         }
-        if p.isEmpty { p = "/" }
-        return p
+        return (raw.isEmpty ? "/" : raw, query)
+    }
+
+    /// 持续读取以便及时感知观看端断开（摄像头关闭时没有帧可发，只能靠 FIN 判断）。
+    private func watchForClose(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak conn] _, _, isComplete, error in
+            guard let self = self, let conn = conn else { return }
+            if isComplete || error != nil {
+                self.drop(conn)
+            } else {
+                self.watchForClose(conn)
+            }
+        }
     }
 
     /// 取本机局域网 IPv4：优先 Wi-Fi (en0)，其次热点/有线桥接。
@@ -356,7 +785,7 @@ final class CameraServer: NSObject, ObservableObject {
         return usable.first?.ip
     }
 
-    /// 局域网设备用浏览器打开 `/` 时看到的页面：深色取景框 + 实时画面 + 截图/全屏。
+    /// 局域网设备用浏览器打开 `/` 时看到的页面：深色取景框 + 实时画面 + 镜头/变焦/摄像头/麦克风控制。
     static func pageHTML(name: String) -> String {
         let safeName = name
             .replacingOccurrences(of: "&", with: "&amp;")
@@ -373,73 +802,311 @@ final class CameraServer: NSObject, ObservableObject {
         <meta name="theme-color" content="#0B0F14">
         <title>守望 Cam · \(safeName)</title>
         <style>
-          *{box-sizing:border-box}
-          html,body{margin:0;height:100%;background:#0B0F14;color:#F2F4F7;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          html,body{margin:0;height:100%;background:#0B0F14;color:#F2F4F7;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;overflow-x:hidden}
           body{display:flex;flex-direction:column}
           header{display:flex;align-items:center;gap:10px;padding:12px 16px;padding-top:max(12px,env(safe-area-inset-top))}
+          .who{min-width:0;flex:1}
           .dot{width:8px;height:8px;border-radius:50%;background:#2DD4BF;box-shadow:0 0 0 4px rgba(45,212,191,.16);flex:none}
           .dot.off{background:#F04438;box-shadow:0 0 0 4px rgba(240,68,56,.16)}
-          .title{font-size:14px;font-weight:600;letter-spacing:.01em}
-          .sub{font-size:11px;color:#8A929E;margin-top:2px}
-          .clock{margin-left:auto;font:500 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#A3ACB9}
-          #stage{flex:1;min-height:0;background:#000;display:flex;align-items:center;justify-content:center;position:relative}
+          .title{font-size:14px;font-weight:600;letter-spacing:.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .sub{font-size:11px;color:#8A929E;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .clock{font:500 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#A3ACB9;flex:none}
+          .icon-btn{width:44px;height:44px;border-radius:13px;border:0;background:#1C2027;color:#F2F4F7;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
+          .icon-btn svg{width:18px;height:18px}
+          #stage{flex:1;min-height:0;background:#000;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
           #stage img{width:100%;height:100%;object-fit:contain;display:block}
           #hint{position:absolute;font-size:13px;color:#A3ACB9}
-          footer{display:flex;gap:10px;padding:12px 16px;padding-bottom:max(12px,env(safe-area-inset-bottom))}
-          .btn{flex:1;display:flex;align-items:center;justify-content:center;height:44px;border-radius:13px;font-size:14px;font-weight:600;text-decoration:none;border:0;cursor:pointer;background:#1C2027;color:#F2F4F7;font-family:inherit}
-          .btn.primary{background:#0FB5A5;color:#04211E}
+          #off{position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:radial-gradient(circle at 50% 40%,#141B23,#070A0E 70%);text-align:center;padding:24px}
+          #off.show{display:flex}
+          #off .ic{width:56px;height:56px;border-radius:18px;background:#161B22;display:flex;align-items:center;justify-content:center;color:#8A929E;margin-bottom:4px}
+          #off .ic svg{width:26px;height:26px}
+          #offTitle{font-size:15px;font-weight:600}
+          #offText{font-size:12px;color:#8A929E}
+          #offBtn{margin-top:8px;height:44px;padding:0 22px;border-radius:13px;border:0;background:#0FB5A5;color:#04211E;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer}
+          #toast{position:absolute;left:16px;right:16px;bottom:14px;background:rgba(240,68,56,.94);color:#fff;font-size:12.5px;padding:10px 14px;border-radius:12px;opacity:0;transform:translateY(8px);transition:opacity .2s,transform .2s;pointer-events:none;text-align:center}
+          #toast.show{opacity:1;transform:none}
+          footer{padding:10px 16px;padding-bottom:max(12px,env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:10px;background:#0E1218}
+          #dock{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+          .ctl{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;height:62px;border-radius:15px;border:1px solid rgba(255,255,255,.06);background:#1C2027;color:#F2F4F7;font-family:inherit;cursor:pointer;padding:0;transition:background .15s,border-color .15s,transform .1s}
+          .ctl svg{width:20px;height:20px}
+          .ctl .lbl{font-size:12px;font-weight:600;line-height:1.1}
+          .ctl .val{font-size:10px;color:#8A929E;line-height:1.1}
+          .ctl.active{background:rgba(45,212,191,.14);border-color:rgba(45,212,191,.38);color:#5EEAD4}
+          .ctl.active .val{color:#8FD9CF}
+          .ctl:active{transform:scale(.97)}
+          #row{display:flex;gap:8px;align-items:center}
+          .zoom{display:flex;align-items:center;gap:2px;background:#1C2027;border-radius:13px;height:44px;padding:0 4px;border:1px solid rgba(255,255,255,.06);flex:1;justify-content:space-between}
+          .zoom button{width:44px;height:36px;border-radius:10px;border:0;background:transparent;color:#F2F4F7;font-size:19px;font-weight:600;cursor:pointer;font-family:inherit}
+          .zoom button:disabled{color:#4A525E;cursor:default}
+          .zoom span{min-width:48px;text-align:center;font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#F2F4F7}
+          .btn{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;height:44px;padding:0 10px;border-radius:13px;font-size:13px;font-weight:600;text-decoration:none;border:0;cursor:pointer;background:#1C2027;color:#F2F4F7;font-family:inherit;transition:transform .1s}
+          .btn svg{width:16px;height:16px}
+          .btn:active{transform:scale(.97)}
+          @media (min-width:720px){
+            body{align-items:center}
+            body>*{width:100%;max-width:720px}
+            footer{background:transparent}
+          }
         </style>
         </head>
         <body>
         <header>
           <span class="dot off" id="dot"></span>
-          <div>
+          <div class="who">
             <div class="title">守望 Cam · \(safeName)</div>
             <div class="sub" id="state">正在连接画面…</div>
           </div>
+          <button class="icon-btn" id="re" title="重新连接" aria-label="重新连接">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
           <div class="clock" id="clock">--:--:--</div>
         </header>
         <div id="stage">
           <img id="v" alt="实时画面">
           <div id="hint">正在获取实时画面…</div>
+          <div id="off">
+            <div class="ic">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 16v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/><path d="M10.5 5H14a2 2 0 0 1 2 2v3.5l4-2.5v8l-4-2.5"/><path d="M2 2l20 20"/></svg>
+            </div>
+            <div id="offTitle">摄像头已关闭</div>
+            <div id="offText">为省电已停止采集</div>
+            <button id="offBtn">打开摄像头</button>
+          </div>
+          <div id="toast"></div>
         </div>
         <footer>
-          <button class="btn" id="fs">全屏</button>
-          <a class="btn" href="/snapshot.jpg" download="watchcam.jpg">截图</a>
-          <button class="btn primary" id="re">重新连接</button>
+          <div id="dock">
+            <button class="ctl" id="flip">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+              <span class="lbl">切换镜头</span><span class="val">当前 后置</span>
+            </button>
+            <button class="ctl" id="cam">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 10l5.5-3v10L15 14"/><rect x="2" y="6" width="13" height="12" rx="2.5"/></svg>
+              <span class="lbl">摄像头</span><span class="val">开启中</span>
+            </button>
+            <button class="ctl" id="mic">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg>
+              <span class="lbl">麦克风</span><span class="val">已关闭</span>
+            </button>
+          </div>
+          <div id="row">
+            <div class="zoom">
+              <button id="zo" aria-label="缩小">−</button>
+              <span id="zval">1.0×</span>
+              <button id="zi" aria-label="放大">＋</button>
+            </div>
+            <a class="btn" id="snap" href="/snapshot.jpg" download="watchcam.jpg">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a2 2 0 0 1 2-2h2.5l1.2-1.8A1 1 0 0 1 9.5 4h5a1 1 0 0 1 .8.4L16.5 6H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.2"/></svg>
+              截图
+            </a>
+            <button class="btn" id="fs">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+              全屏
+            </button>
+          </div>
         </footer>
         <script>
+        (function () {
           var v = document.getElementById('v');
           var dot = document.getElementById('dot');
-          var state = document.getElementById('state');
+          var stateEl = document.getElementById('state');
           var hint = document.getElementById('hint');
+          var off = document.getElementById('off');
+          var offText = document.getElementById('offText');
+          var offBtn = document.getElementById('offBtn');
           var clock = document.getElementById('clock');
+          var flipBtn = document.getElementById('flip');
+          var camBtn = document.getElementById('cam');
+          var micBtn = document.getElementById('mic');
+          var zoBtn = document.getElementById('zo');
+          var ziBtn = document.getElementById('zi');
+          var zval = document.getElementById('zval');
+          var toast = document.getElementById('toast');
+          var reBtn = document.getElementById('re');
           var connected = false;
+          var connectTimer = null;
+          var toastTimer = null;
+          var lastErr = '';
+          var wantMic = false;
+          var st = { cameraOn: false, micOn: false, front: false, zoom: 1, maxZoom: 5, viewers: 0, micError: '' };
+
+          function showToast(msg) {
+            toast.textContent = msg;
+            toast.className = 'show';
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(function () { toast.className = ''; }, 2800);
+          }
+
+          function setVal(btn, text) {
+            var el = btn.querySelector('.val');
+            if (el) { el.textContent = text; }
+          }
+
+          // ---- 麦克风：16kHz 单声道 PCM，用 Web Audio 排程播放 ----
+          var audioCtx = null;
+          var audioAbort = null;
+          var audioNext = 0;
+          var audioStarting = false;
+
+          function playSamples(samples) {
+            if (!audioCtx) { return; }
+            var buf = audioCtx.createBuffer(1, samples.length, 16000);
+            if (buf.copyToChannel) { buf.copyToChannel(samples, 0); }
+            else { buf.getChannelData(0).set(samples); }
+            var src = audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(audioCtx.destination);
+            var now = audioCtx.currentTime;
+            if (audioNext < now + 0.04 || audioNext > now + 0.9) { audioNext = now + 0.1; }
+            src.start(audioNext);
+            audioNext += buf.duration;
+          }
+
+          function startAudio() {
+            if (audioCtx || audioStarting) { return; }
+            var AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) { showToast('当前浏览器不支持音频播放'); return; }
+            audioStarting = true;
+            audioCtx = new AC();
+            if (audioCtx.resume) { audioCtx.resume(); }
+            audioNext = 0;
+            audioAbort = new AbortController();
+            fetch('/audio?t=' + Date.now(), { signal: audioAbort.signal, cache: 'no-store' }).then(function (res) {
+              if (!res.ok || !res.body) { throw new Error('audio'); }
+              var reader = res.body.getReader();
+              var leftover = new Uint8Array(0);
+              function pump() {
+                return reader.read().then(function (r) {
+                  if (r.done) { throw new Error('end'); }
+                  var chunk = r.value;
+                  var bytes = new Uint8Array(leftover.length + chunk.length);
+                  bytes.set(leftover, 0);
+                  bytes.set(chunk, leftover.length);
+                  var usable = bytes.length - (bytes.length % 2);
+                  leftover = bytes.slice(usable);
+                  if (usable > 0) {
+                    var view = new DataView(bytes.buffer, bytes.byteOffset, usable);
+                    var n = usable / 2;
+                    var samples = new Float32Array(n);
+                    for (var i = 0; i < n; i++) { samples[i] = view.getInt16(i * 2, true) / 32768; }
+                    playSamples(samples);
+                  }
+                  return pump();
+                });
+              }
+              return pump();
+            }).catch(function () {
+              stopAudio();
+            });
+          }
+
+          function stopAudio() {
+            audioStarting = false;
+            if (audioAbort) { try { audioAbort.abort(); } catch (e) {} audioAbort = null; }
+            if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
+            audioNext = 0;
+          }
+
+          function applyState(s) {
+            st = s;
+            if (s.micError && s.micError !== lastErr) {
+              lastErr = s.micError;
+              wantMic = false;
+              showToast(s.micError);
+            }
+            if (!s.micError) { lastErr = ''; }
+
+            if (s.cameraOn) {
+              off.className = '';
+              dot.className = connected ? 'dot' : 'dot off';
+              if (connected) {
+                hint.style.display = 'none';
+                stateEl.textContent = '实时画面 · ' + (s.front ? '前置' : '后置') + ' · ' + Number(s.zoom).toFixed(1) + '×';
+              }
+            } else {
+              off.className = 'show';
+              offText.textContent = s.micOn ? '摄像头已关闭 · 麦克风监听中' : '为省电已停止采集';
+              dot.className = 'dot off';
+              hint.style.display = 'none';
+              stateEl.textContent = connected ? (s.micOn ? '麦克风监听中 · 摄像头已关闭' : '摄像头已关闭 · 省电中') : '正在连接画面…';
+            }
+
+            setVal(flipBtn, s.front ? '当前 前置' : '当前 后置');
+            setVal(camBtn, s.cameraOn ? '开启中' : '已关闭');
+            camBtn.className = s.cameraOn ? 'ctl active' : 'ctl';
+            if (s.micOn) { wantMic = false; }
+            setVal(micBtn, s.micOn ? '监听中' : (wantMic ? '等待授权…' : '已关闭'));
+            micBtn.className = s.micOn ? 'ctl active' : 'ctl';
+            zval.textContent = Number(s.zoom).toFixed(1) + '×';
+            zoBtn.disabled = !s.cameraOn || s.zoom <= 1.01;
+            ziBtn.disabled = !s.cameraOn || s.zoom >= s.maxZoom - 0.01;
+
+            if (s.micOn) {
+              if (!audioCtx) { startAudio(); }
+            } else if (audioCtx || audioStarting) {
+              stopAudio();
+            }
+          }
+
+          function refresh() {
+            fetch('/state?t=' + Date.now(), { cache: 'no-store' })
+              .then(function (r) { return r.json(); })
+              .then(applyState)
+              .catch(function () {});
+          }
+
+          function control(q) {
+            return fetch('/control?' + q + '&t=' + Date.now(), { cache: 'no-store' })
+              .then(function (r) { return r.json(); })
+              .then(function (j) {
+                if (!j.ok && j.error) { wantMic = false; showToast(j.error); }
+                refresh();
+              })
+              .catch(function () { wantMic = false; showToast('操作失败，请检查网络连接'); });
+          }
+
           function connect() {
             connected = false;
             dot.className = 'dot off';
-            state.textContent = '正在连接画面…';
             hint.style.display = 'block';
-            hint.textContent = '正在获取实时画面…';
+            hint.textContent = '正在开启手机摄像头…';
+            clearTimeout(connectTimer);
             v.src = '/stream?t=' + Date.now();
-            setTimeout(function () {
-              if (!connected) {
-                connected = true;
-                dot.className = 'dot';
-                state.textContent = '实时画面 · 局域网直连';
-                hint.style.display = 'none';
-              }
-            }, 1800);
+            connectTimer = setTimeout(function () {
+              connected = true;
+              refresh();
+            }, 1500);
+            refresh();
           }
+
           v.onerror = function () {
             connected = false;
             dot.className = 'dot off';
-            state.textContent = '连接中断，正在重试…';
+            stateEl.textContent = '连接中断，正在重试…';
             hint.style.display = 'block';
             hint.textContent = '连接中断，正在重试…';
             setTimeout(connect, 1500);
           };
-          document.getElementById('re').onclick = connect;
+
+          flipBtn.onclick = function () { control('action=flip'); };
+          camBtn.onclick = function () { control('action=camera&on=' + (st.cameraOn ? '0' : '1')); };
+          offBtn.onclick = function () { control('action=camera&on=1'); };
+          zoBtn.onclick = function () { control('action=zoom&value=' + Math.max(1, st.zoom - 0.5).toFixed(2)); };
+          ziBtn.onclick = function () { control('action=zoom&value=' + Math.min(st.maxZoom, st.zoom + 0.5).toFixed(2)); };
+          micBtn.onclick = function () {
+            if (st.micOn) {
+              wantMic = false;
+              control('action=mic&on=0');
+            } else if (wantMic) {
+              showToast('请在手机上允许麦克风权限');
+            } else {
+              wantMic = true;
+              setVal(micBtn, '等待授权…');
+              control('action=mic&on=1');
+            }
+          };
+          reBtn.onclick = connect;
           document.getElementById('fs').onclick = function () {
             var el = document.documentElement;
             if (el.requestFullscreen) { el.requestFullscreen(); }
@@ -449,7 +1116,9 @@ final class CameraServer: NSObject, ObservableObject {
             var d = new Date();
             clock.textContent = d.toTimeString().slice(0, 8);
           }, 1000);
+          setInterval(refresh, 1000);
           connect();
+        })();
         </script>
         </body>
         </html>
@@ -482,23 +1151,48 @@ final class CameraServer: NSObject, ObservableObject {
         }
     }
 
+    private func closeAudioClients() {
+        let conns = Array(audioClients.values)
+        audioClients.removeAll()
+        for conn in conns {
+            conn.cancel()
+        }
+    }
+
     private func drop(_ conn: NWConnection) {
         let id = ObjectIdentifier(conn)
         pending[id] = nil
+        if audioClients.removeValue(forKey: id) != nil {
+            conn.cancel()
+            return
+        }
         if clientsMap.removeValue(forKey: id) != nil {
             let count = clientsMap.count
             DispatchQueue.main.async {
                 self.clients = count
+            }
+            if count == 0 {
+                sessionQueue.async { [weak self] in
+                    self?.setViewerPresent(false)
+                }
             }
         }
         conn.cancel()
     }
 }
 
-// MARK: - 视频帧处理
+// MARK: - 视频帧 / 音频帧处理
 
-extension CameraServer: AVCaptureVideoDataOutputSampleBufferDelegate {
+extension CameraServer: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output is AVCaptureAudioDataOutput {
+            handleAudio(sampleBuffer)
+        } else {
+            handleVideo(sampleBuffer)
+        }
+    }
+
+    private func handleVideo(_ sampleBuffer: CMSampleBuffer) {
         let now = Date()
         guard now.timeIntervalSince(lastBroadcast) >= 0.12 else { return }
         lastBroadcast = now
@@ -519,6 +1213,31 @@ extension CameraServer: AVCaptureVideoDataOutputSampleBufferDelegate {
             self.latestJPEG = jpeg
             self.broadcast(jpeg)
             self.countFrame(now: now)
+        }
+    }
+
+    private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var length = 0
+        var dataPointer: UnsafeMutablePointer<Int8>?
+        let status = CMBlockBufferGetDataPointer(
+            block,
+            atOffset: 0,
+            lengthAtOffsetOut: nil,
+            totalLengthOut: &length,
+            dataPointerOut: &dataPointer
+        )
+        guard status == kCMBlockBufferNoErr, let ptr = dataPointer, length > 0 else { return }
+        let data = Data(bytes: UnsafeRawPointer(ptr), count: length)
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            for (_, conn) in self.audioClients {
+                conn.send(content: data, completion: .contentProcessed { [weak self] error in
+                    if error != nil {
+                        self?.drop(conn)
+                    }
+                })
+            }
         }
     }
 

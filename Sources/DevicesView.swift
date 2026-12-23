@@ -42,7 +42,7 @@ struct DevicesView: View {
 
                     heroCard
 
-                    if case .running = server.state {
+                    if server.isMonitoring {
                         webAccessCard
                     }
 
@@ -95,16 +95,8 @@ struct DevicesView: View {
         switch server.state {
         case .idle:
             idleHero
-        case .starting:
-            heroShell {
-                HStack(spacing: 12) {
-                    ProgressView().tint(.white)
-                    Text("正在启动摄像头…")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                .frame(maxWidth: .infinity, minHeight: 120)
-            }
+        case .standby:
+            standbyHero
         case .running:
             runningHero
         case .denied:
@@ -163,7 +155,7 @@ struct DevicesView: View {
                 .lineSpacing(4)
                 .padding(.top, 14)
 
-            Text("后置摄像头 · 局域网直连 · 画面不经过云端")
+            Text("按需开启摄像头 · 局域网直连 · 画面不经过云端")
                 .font(.system(size: 12.5))
                 .foregroundStyle(.white.opacity(0.6))
                 .padding(.top, 6)
@@ -193,42 +185,111 @@ struct DevicesView: View {
         )
     }
 
+    private var standbyHero: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Circle().fill(Color.wcLive).frame(width: 7, height: 7)
+                Text(server.clients > 0 ? "已连接 \(server.clients) 台 · 摄像头已关闭" : "待机中 · 相机未开启")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.78))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.08))
+            .clipShape(Capsule())
+
+            Text(server.clients > 0 ? "观看端关闭了摄像头" : "有人观看时，\n才打开摄像头")
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineSpacing(4)
+                .padding(.top, 14)
+
+            Text(server.clients > 0
+                 ? "在观看端重新打开摄像头即可恢复画面。"
+                 : "平时相机保持休眠，省电、不发热；观看端连上后自动开启，全部离开后自动关闭。")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.white.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 6)
+
+            HStack(spacing: 10) {
+                if let started = server.startedAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text("已待机 \(Self.elapsed(from: started, to: context.date))")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                }
+                Spacer(minLength: 8)
+                Button {
+                    server.stop()
+                } label: {
+                    Text("结束监控")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(height: 44)
+                        .padding(.horizontal, 18)
+                        .background(Color.wcRec)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 18)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.wcHero)
+        )
+    }
+
     private var runningHero: some View {
         VStack(spacing: 0) {
-            ZStack(alignment: .topLeading) {
-                CameraPreview(session: server.session)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 210)
-                    .clipped()
+            ZStack {
+                Group {
+                    if server.cameraOn {
+                        CameraPreview(session: server.session)
+                    } else {
+                        cameraOffPlaceholder
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 210)
+                .clipped()
 
-                HStack {
-                    HStack(spacing: 5) {
-                        Circle().fill(Color.wcRec).frame(width: 7, height: 7)
-                        Text("REC")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                VStack(spacing: 0) {
+                    HStack {
+                        captureBadge
+                        Spacer()
+                        Text(server.cameraOn
+                             ? "\(server.clients) 台观看 · \(server.fps) fps"
+                             : "\(server.clients) 台观看 · 相机已关")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(.white)
-                        if let started = server.startedAt {
-                            TimelineView(.periodic(from: .now, by: 1)) { context in
-                                Text(Self.elapsed(from: started, to: context.date))
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    Spacer()
+                    if server.cameraOn {
+                        HStack {
+                            HStack(spacing: 6) {
+                                Text(server.usingFront ? "前置" : "后置")
+                                Text(String(format: "%.1f×", Double(server.zoom)))
+                                if server.micOn {
+                                    Text("麦克风")
+                                }
                             }
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            Spacer()
                         }
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.55))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    Spacer()
-
-                    Text("\(server.clients) 台观看 · \(server.fps) fps")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.55))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .padding(10)
             }
@@ -240,7 +301,7 @@ struct DevicesView: View {
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("正在监控中")
+                    Text(server.cameraOn ? "正在监控中" : (server.micOn ? "麦克风监听中" : "摄像头已关闭"))
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.wcText)
                     Text("同一 Wi-Fi 下用浏览器打开下方地址即可观看")
@@ -264,6 +325,45 @@ struct DevicesView: View {
             }
             .padding(.top, 14)
         }
+    }
+
+    private var cameraOffPlaceholder: some View {
+        ZStack {
+            Color(hex: 0x0B1016)
+            VStack(spacing: 8) {
+                Image(systemName: server.micOn ? "mic.fill" : "video.slash.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.6))
+                Text(server.micOn ? "麦克风监听中 · 摄像头已关闭" : "摄像头已关闭")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                Text("由观看端控制 · 省电中")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+        }
+    }
+
+    private var captureBadge: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(server.cameraOn ? Color.wcRec : Color.wcAccent)
+                .frame(width: 7, height: 7)
+            Text(server.cameraOn ? "REC" : (server.micOn ? "MIC" : "IDLE"))
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+            if let started = server.captureStartedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(Self.elapsed(from: started, to: context.date))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.55))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: - 局域网网页访问
@@ -302,7 +402,7 @@ struct DevicesView: View {
                             .foregroundStyle(Color.wcText)
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
-                        Text("同一 Wi-Fi 下的电脑或手机，用浏览器打开这个地址，或扫左侧二维码，就能看实时画面。")
+                        Text("同一 Wi-Fi 下的电脑或手机，用浏览器打开这个地址，或扫左侧二维码，就能看实时画面，并可切换前后镜头、缩放、开关摄像头与麦克风。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(Color.wcText2)
                             .fixedSize(horizontal: false, vertical: true)
