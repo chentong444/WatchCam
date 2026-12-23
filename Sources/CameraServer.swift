@@ -81,6 +81,15 @@ final class CameraServer: NSObject, ObservableObject {
     private var audioOutput: AVCaptureAudioDataOutput?
     private var viewerLeaveWork: DispatchWorkItem?
 
+    private var audioConverter: AVAudioConverter?
+    private var audioInFormat: AVAudioFormat?
+    private let audioOutFormat = AVAudioFormat(
+        commonFormat: .pcmFormatInt16,
+        sampleRate: 16000,
+        channels: 1,
+        interleaved: true
+    )!
+
     private let ciContext = CIContext()
     private var latestJPEG: Data?
     private var lastBroadcast = Date.distantPast
@@ -278,15 +287,6 @@ final class CameraServer: NSObject, ObservableObject {
             }
             if audioOutput == nil {
                 let out = AVCaptureAudioDataOutput()
-                out.audioSettings = [
-                    AVFormatIDKey: kAudioFormatLinearPCM,
-                    AVSampleRateKey: 16000.0,
-                    AVNumberOfChannelsKey: 1,
-                    AVLinearPCMBitDepthKey: 16,
-                    AVLinearPCMIsFloatKey: false,
-                    AVLinearPCMIsBigEndianKey: false,
-                    AVLinearPCMIsNonInterleaved: false
-                ]
                 out.setSampleBufferDelegate(self, queue: audioQueue)
                 if session.canAddOutput(out) {
                     session.addOutput(out)
@@ -1216,19 +1216,63 @@ extension CameraServer: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         }
     }
 
+    /// iOS 上 `AVCaptureAudioDataOutput.audioSettings` 不可用，这里把采集到的原始音频
+    /// 通过 `AVAudioConverter` 转成 16kHz / 单声道 / Int16 PCM 后推给网页端。
     private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
-        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        var length = 0
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        let status = CMBlockBufferGetDataPointer(
-            block,
-            atOffset: 0,
-            lengthAtOffsetOut: nil,
-            totalLengthOut: &length,
-            dataPointerOut: &dataPointer
+        guard let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc),
+              let inFormat = AVAudioFormat(streamDescription: asbd) else { return }
+        if audioConverter == nil || audioInFormat != inFormat {
+            audioInFormat = inFormat
+            audioConverter = AVAudioConverter(from: inFormat, to: audioOutFormat)
+        }
+        guard let converter = audioConverter else { return }
+
+        let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        guard frameCount > 0, let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: frameCount) else { return }
+        inBuf.frameLength = frameCount
+
+        var abl = AudioBufferList()
+        var blockBuffer: CMBlockBuffer?
+        let copyStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: &abl,
+            bufferListSize: MemoryLayout<AudioBufferList>.size,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
         )
-        guard status == kCMBlockBufferNoErr, let ptr = dataPointer, length > 0 else { return }
-        let data = Data(bytes: UnsafeRawPointer(ptr), count: length)
+        guard copyStatus == noErr else { return }
+
+        let srcList = UnsafeMutableAudioBufferListPointer(&abl)
+        let dstList = UnsafeMutableAudioBufferListPointer(inBuf.mutableAudioBufferList)
+        for i in 0..<min(srcList.count, dstList.count) {
+            guard let srcData = srcList[i].mData, let dstData = dstList[i].mData else { continue }
+            let size = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
+            if size > 0 {
+                memcpy(dstData, srcData, size)
+            }
+        }
+
+        let outCapacity = AVAudioFrameCount(Double(frameCount) * 16000.0 / max(inFormat.sampleRate, 1.0)) + 1024
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: audioOutFormat, frameCapacity: outCapacity) else { return }
+        var supplied = false
+        var convertError: NSError?
+        let status = converter.convert(to: outBuf, error: &convertError) { _, outStatus in
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return inBuf
+        }
+        guard status != .error, outBuf.frameLength > 0, let channel = outBuf.int16ChannelData?[0] else { return }
+
+        let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
+        let data = Data(bytes: UnsafeRawPointer(channel), count: byteCount)
         netQueue.async { [weak self] in
             guard let self = self else { return }
             for (_, conn) in self.audioClients {
