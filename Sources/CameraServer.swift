@@ -64,6 +64,7 @@ final class CameraServer: NSObject, ObservableObject {
 
     private var listener: NWListener?
     private var listenerFallbackWork: DispatchWorkItem?
+    private var listenerGeneration = 0
     private var pending: [ObjectIdentifier: NWConnection] = [:]
     private var clientsMap: [ObjectIdentifier: NWConnection] = [:]
     private var audioClients: [ObjectIdentifier: NWConnection] = [:]
@@ -86,6 +87,7 @@ final class CameraServer: NSObject, ObservableObject {
     private var videoOutput: AVCaptureVideoDataOutput?
     private var audioOutput: AVCaptureAudioDataOutput?
     private var viewerLeaveWork: DispatchWorkItem?
+    private var viewerLeaveGeneration = 0
 
     private var audioConverter: AVAudioConverter?
     private var audioInFormat: AVAudioFormat?
@@ -133,6 +135,7 @@ final class CameraServer: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.monitoring = false
+            self.viewerLeaveGeneration += 1
             self.viewerLeaveWork?.cancel()
             self.viewerLeaveWork = nil
             self.viewerPresent = false
@@ -146,6 +149,7 @@ final class CameraServer: NSObject, ObservableObject {
             guard let self = self else { return }
             self.listenerFallbackWork?.cancel()
             self.listenerFallbackWork = nil
+            self.listenerGeneration += 1
             self.cidSweepTimer?.cancel()
             self.cidSweepTimer = nil
             self.listener?.cancel()
@@ -457,8 +461,10 @@ final class CameraServer: NSObject, ObservableObject {
         viewerLeaveWork = nil
         if present {
             let wasPresent = viewerPresent
+            viewerLeaveGeneration += 1
             viewerPresent = true
             if !wasPresent {
+                // 新的一次观看会话：恢复默认的采集意愿（页面重连时保留当前镜头/变焦）
                 cameraWanted = true
                 micWanted = false
                 frontDesired = false
@@ -470,9 +476,12 @@ final class CameraServer: NSObject, ObservableObject {
             rebuildSession()
         } else {
             guard viewerPresent else { return }
-            // 留 1.2 秒宽限，避免页面刷新/重连时反复开关相机
+            // 留 1.2 秒宽限，避免页面刷新/重连时反复开关相机；
+            // 期间若又有观看端连上，setViewerPresent(true) 会取消这个任务并递增 generation。
+            viewerLeaveGeneration += 1
+            let generation = viewerLeaveGeneration
             let work = DispatchWorkItem { [weak self] in
-                guard let self = self, !self.viewerPresent else { return }
+                guard let self = self, self.viewerLeaveGeneration == generation else { return }
                 self.viewerPresent = false
                 self.cameraWanted = true
                 self.micWanted = false
@@ -489,19 +498,23 @@ final class CameraServer: NSObject, ObservableObject {
 
     private static let preferredPort: UInt16 = 8080
 
-    /// 监听器统一在 netQueue 上创建并持有，避免「先 start 再异步赋值」期间被释放。
-    /// 结束监控后马上重新开始时，8080 端口可能还没被旧 listener 释放，此时 NWListener
-    /// 会进入 `.waiting`（而不是 `.failed`）。这里先等 1.5 秒，仍不可用就退回系统分配端口。
-    private func startListener(port: UInt16 = CameraServer.preferredPort) {
+    /// 监听器统一在 netQueue 上创建并持有。结束监控后马上重新开始时，旧的监听器/连接
+    /// 还没完全释放，8080 端口可能短暂处于 TIME_WAIT 或仍被占用。
+    /// 这里开启 allowLocalEndpointReuse（等价于 SO_REUSEADDR），并在同一端口上重试若干次，
+    /// 保证重启后地址与二维码不变；只有 8080 确实被其他程序长期占用时才退回系统分配端口。
+    private func startListener(port: UInt16 = CameraServer.preferredPort, attempt: Int = 0) {
         netQueue.async { [weak self] in
             guard let self = self else { return }
             self.listenerFallbackWork?.cancel()
             self.listenerFallbackWork = nil
+            self.listenerGeneration += 1
+            let generation = self.listenerGeneration
             self.listener?.cancel()
             self.listener = nil
             do {
                 let params = NWParameters.tcp
                 params.includePeerToPeer = true
+                params.allowLocalEndpointReuse = true
                 let endpointPort = NWEndpoint.Port(rawValue: port) ?? .any
                 let l = try NWListener(using: params, on: endpointPort)
                 l.service = NWListener.Service(name: UIDevice.current.name, type: "_watchcam._tcp")
@@ -509,7 +522,7 @@ final class CameraServer: NSObject, ObservableObject {
                     self?.accept(conn)
                 }
                 l.stateUpdateHandler = { [weak self, weak l] state in
-                    guard let self = self, let l = l else { return }
+                    guard let self = self, let l = l, self.listenerGeneration == generation else { return }
                     switch state {
                     case .ready:
                         self.listenerFallbackWork?.cancel()
@@ -520,21 +533,9 @@ final class CameraServer: NSObject, ObservableObject {
                             self.localIP = CameraServer.wifiAddress()
                         }
                     case .waiting(let error):
-                        if port != 0 {
-                            self.scheduleListenerFallback()
-                        } else {
-                            DispatchQueue.main.async {
-                                self.lastError = error.localizedDescription
-                            }
-                        }
+                        self.handleListenerUnavailable(port: port, attempt: attempt, error: error)
                     case .failed(let error):
-                        if port != 0 {
-                            self.scheduleListenerFallback(immediate: true)
-                        } else {
-                            DispatchQueue.main.async {
-                                self.lastError = error.localizedDescription
-                            }
-                        }
+                        self.handleListenerUnavailable(port: port, attempt: attempt, error: error)
                     default:
                         break
                     }
@@ -542,33 +543,42 @@ final class CameraServer: NSObject, ObservableObject {
                 self.listener = l
                 l.start(queue: self.netQueue)
             } catch {
-                if port != 0 {
-                    self.startListener(port: 0)
-                } else {
-                    DispatchQueue.main.async {
-                        self.lastError = error.localizedDescription
-                    }
-                }
+                self.handleListenerUnavailable(port: port, attempt: attempt, error: nil)
             }
         }
     }
 
-    private func scheduleListenerFallback(immediate: Bool = false) {
-        if listenerFallbackWork != nil { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            self.listenerFallbackWork = nil
-            guard let current = self.listener else { return }
-            if case .ready = current.state { return }
-            current.cancel()
-            self.listener = nil
-            self.startListener(port: 0)
+    /// 端口暂时不可用：优先在同一端口重试（保留 8080 地址），多次失败后才回退到系统分配端口。
+    /// 必须在 netQueue 上调用。
+    private func handleListenerUnavailable(port: UInt16, attempt: Int, error: NWError?) {
+        if port != 0 {
+            if attempt < 12 {
+                // 递增 generation，忽略旧 listener 后续的状态回调
+                listenerGeneration += 1
+                listener?.cancel()
+                listener = nil
+                let scheduledGeneration = listenerGeneration
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.listenerGeneration == scheduledGeneration else { return }
+                    self.listenerFallbackWork = nil
+                    self.startListener(port: port, attempt: attempt + 1)
+                }
+                listenerFallbackWork?.cancel()
+                listenerFallbackWork = work
+                netQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
+                return
+            }
+            // 重试多次仍不可用（8080 被其他程序占用），退回系统分配端口
+            listenerGeneration += 1
+            listener?.cancel()
+            listener = nil
+            startListener(port: 0, attempt: 0)
+            return
         }
-        listenerFallbackWork = work
-        if immediate {
-            netQueue.async(execute: work)
-        } else {
-            netQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+        if let error = error {
+            DispatchQueue.main.async {
+                self.lastError = error.localizedDescription
+            }
         }
     }
 
@@ -588,13 +598,14 @@ final class CameraServer: NSObject, ObservableObject {
         }
     }
 
-    /// 网页每秒轮询 `/state` 刷新心跳；超过 12 秒没有心跳就认为页面已关闭，
-    /// 主动断开它的 `/stream`、`/audio` 连接，避免僵尸连接让摄像头一直开着。
+    /// 兜底清理：网页每秒轮询 `/state` 刷新心跳；长时间没有心跳（例如浏览器异常退出、
+    /// FIN 与 /leave 都没送达）就认为页面已关闭，主动断开它的 `/stream`、`/audio`。
+    /// 阈值取 90 秒：浏览器对后台标签页会把定时器节流到约 1 分钟一次，避免误杀仍开着的页面。
     private func sweepStaleClients() {
         let now = Date()
         var stale: [NWConnection] = []
         for (id, cid) in connCID {
-            guard let last = cidLastSeen[cid], now.timeIntervalSince(last) > 12 else { continue }
+            guard let last = cidLastSeen[cid], now.timeIntervalSince(last) > 90 else { continue }
             if let conn = clientsMap[id] ?? audioClients[id] {
                 stale.append(conn)
             }
@@ -638,18 +649,28 @@ final class CameraServer: NSObject, ObservableObject {
         conn.start(queue: netQueue)
     }
 
-    private func receiveRequest(_ conn: NWConnection) {
+    /// 累积读取直到拿到完整请求头（`\r\n\r\n`）再解析，避免请求被 TCP 分片时
+    /// `/stream?cid=...` 里的 cid 被截断，导致该连接无法被 `/leave` 与心跳清理追踪。
+    private func receiveRequest(_ conn: NWConnection, buffer: Data = Data()) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
             guard let self = self else { return }
             let id = ObjectIdentifier(conn)
-            if self.pending[id] != nil {
-                self.pending[id] = nil
-            }
+            var buf = buffer
             if let data = data, !data.isEmpty {
-                self.handleRequest(conn, data: data)
-            } else if error != nil || isComplete {
-                self.drop(conn)
+                buf.append(data)
             }
+            if let headerEnd = buf.range(of: Data("\r\n\r\n".utf8)) {
+                self.pending[id] = nil
+                self.handleRequest(conn, data: buf.subdata(in: 0..<headerEnd.upperBound))
+                return
+            }
+            if isComplete || error != nil || buf.count > 16384 {
+                // 没等到完整请求头就断开了，或请求异常过大
+                self.pending[id] = nil
+                self.drop(conn)
+                return
+            }
+            self.receiveRequest(conn, buffer: buf)
         }
     }
 
