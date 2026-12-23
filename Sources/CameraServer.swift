@@ -65,6 +65,8 @@ final class CameraServer: NSObject, ObservableObject {
     private var listener: NWListener?
     private var listenerFallbackWork: DispatchWorkItem?
     private var listenerGeneration = 0
+    /// 是否接受观看端连接（netQueue 私有）：结束监控后保留监听器，但拒绝新的 /stream、/audio
+    private var acceptingViewers = false
     private var pending: [ObjectIdentifier: NWConnection] = [:]
     private var clientsMap: [ObjectIdentifier: NWConnection] = [:]
     private var audioClients: [ObjectIdentifier: NWConnection] = [:]
@@ -147,13 +149,21 @@ final class CameraServer: NSObject, ObservableObject {
         }
         netQueue.async { [weak self] in
             guard let self = self else { return }
+            self.acceptingViewers = false
             self.listenerFallbackWork?.cancel()
             self.listenerFallbackWork = nil
-            self.listenerGeneration += 1
             self.cidSweepTimer?.cancel()
             self.cidSweepTimer = nil
-            self.listener?.cancel()
-            self.listener = nil
+            // 关键：已就绪的监听器保留不销毁。有视频流时 /stream 长连接取消后底层
+            // socket 释放较慢，若这里销毁监听器，重新开始时 8080 会被旧连接占住，
+            // 重试失败就会退回随机端口。保留监听器，重新开始监控时直接复用，端口不变。
+            if let l = self.listener, case .ready = l.state {
+                // 保留监听
+            } else {
+                self.listenerGeneration += 1
+                self.listener?.cancel()
+                self.listener = nil
+            }
             for (_, conn) in self.clientsMap { conn.cancel() }
             for (_, conn) in self.pending { conn.cancel() }
             for (_, conn) in self.audioClients { conn.cancel() }
@@ -172,8 +182,7 @@ final class CameraServer: NSObject, ObservableObject {
                 self.cameraOn = false
                 self.micOn = false
                 self.micError = nil
-                self.port = 0
-                self.localIP = nil
+                // port / localIP 保留：监听器还在，重新开始时地址不变
                 self.state = .idle
                 UIApplication.shared.isIdleTimerDisabled = false
             }
@@ -218,8 +227,25 @@ final class CameraServer: NSObject, ObservableObject {
             // 待机时也要保持前台亮屏，否则系统会挂起监听
             UIApplication.shared.isIdleTimerDisabled = true
         }
-        startListener()
+        ensureListener()
         startSweepTimer()
+    }
+
+    /// 开始监控时确保监听器可用：已就绪则直接复用（端口不变），否则才重新创建。
+    private func ensureListener() {
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.acceptingViewers = true
+            if let l = self.listener, case .ready = l.state, self.port != 0 {
+                // 复用现有监听器，只刷新一下 Wi-Fi 地址
+                let ip = CameraServer.wifiAddress()
+                DispatchQueue.main.async {
+                    self.localIP = ip
+                }
+                return
+            }
+            self.startListener(port: CameraServer.preferredPort, attempt: 0)
+        }
     }
 
     private func preset(for q: Int) -> AVCaptureSession.Preset {
@@ -683,6 +709,11 @@ final class CameraServer: NSObject, ObservableObject {
             let html = CameraServer.pageHTML(name: UIDevice.current.name)
             respond(conn, status: "200 OK", type: "text/html; charset=utf-8", body: Data(html.utf8))
         case "/stream", "/mjpeg", "/video":
+            guard acceptingViewers else {
+                respond(conn, status: "503 Service Unavailable", type: "text/plain; charset=utf-8",
+                        body: Data("监控已停止".utf8))
+                return
+            }
             let id = ObjectIdentifier(conn)
             let cid = req.query["cid"] ?? ""
             if !cid.isEmpty {
@@ -711,6 +742,11 @@ final class CameraServer: NSObject, ObservableObject {
             sendHeader(to: conn)
             watchForClose(conn)
         case "/audio":
+            guard acceptingViewers else {
+                respond(conn, status: "503 Service Unavailable", type: "text/plain; charset=utf-8",
+                        body: Data("监控已停止".utf8))
+                return
+            }
             let id = ObjectIdentifier(conn)
             let cid = req.query["cid"] ?? ""
             if !cid.isEmpty {
@@ -750,6 +786,10 @@ final class CameraServer: NSObject, ObservableObject {
     }
 
     private func handleControl(_ conn: NWConnection, query: [String: String]) {
+        guard acceptingViewers else {
+            respondJSON(conn, ok: false, error: "监控已停止")
+            return
+        }
         let action = query["action"] ?? ""
         switch action {
         case "flip":
@@ -835,6 +875,7 @@ final class CameraServer: NSObject, ObservableObject {
         var dict: [String: Any] = [:]
         DispatchQueue.main.sync {
             dict = [
+                "monitoring": self.isMonitoring,
                 "cameraOn": self.cameraOn,
                 "micOn": self.micOn,
                 "front": self.usingFront,
@@ -1060,6 +1101,7 @@ final class CameraServer: NSObject, ObservableObject {
           var stateEl = document.getElementById('state');
           var hint = document.getElementById('hint');
           var off = document.getElementById('off');
+          var offTitle = document.getElementById('offTitle');
           var offText = document.getElementById('offText');
           var offBtn = document.getElementById('offBtn');
           var clock = document.getElementById('clock');
@@ -1092,7 +1134,8 @@ final class CameraServer: NSObject, ObservableObject {
           var toastTimer = null;
           var lastErr = '';
           var wantMic = false;
-          var st = { cameraOn: false, micOn: false, front: false, zoom: 1, maxZoom: 5, viewers: 0, micError: '' };
+          var wasStopped = false;
+          var st = { monitoring: true, cameraOn: false, micOn: false, front: false, zoom: 1, maxZoom: 5, viewers: 0, micError: '' };
 
           function showToast(msg) {
             toast.textContent = msg;
@@ -1173,6 +1216,31 @@ final class CameraServer: NSObject, ObservableObject {
 
           function applyState(s) {
             st = s;
+
+            // 手机端已结束监控：保留网页，显示停止状态并断开画面；重新开始后自动恢复。
+            if (s.monitoring === false) {
+              wasStopped = true;
+              connected = false;
+              clearTimeout(connectTimer);
+              dot.className = 'dot off';
+              hint.style.display = 'none';
+              stateEl.textContent = '监控已停止';
+              if (v.getAttribute('src')) { v.removeAttribute('src'); }
+              off.className = 'show';
+              offTitle.textContent = '监控已停止';
+              offText.textContent = '等待手机重新开始监控…';
+              offBtn.style.display = 'none';
+              stopAudio();
+              return;
+            }
+            if (wasStopped) {
+              wasStopped = false;
+              offBtn.style.display = '';
+              offTitle.textContent = '摄像头已关闭';
+              off.className = '';
+              connect();
+            }
+
             if (s.micError && s.micError !== lastErr) {
               lastErr = s.micError;
               wantMic = false;
@@ -1230,6 +1298,7 @@ final class CameraServer: NSObject, ObservableObject {
           }
 
           function connect() {
+            if (st.monitoring === false) { return; }
             connected = false;
             dot.className = 'dot off';
             hint.style.display = 'block';
@@ -1246,6 +1315,7 @@ final class CameraServer: NSObject, ObservableObject {
           v.onerror = function () {
             connected = false;
             dot.className = 'dot off';
+            if (st.monitoring === false) { return; }
             stateEl.textContent = '连接中断，正在重试…';
             hint.style.display = 'block';
             hint.textContent = '连接中断，正在重试…';
