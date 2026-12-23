@@ -21,8 +21,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 守望 Cam
-        CFBundleShortVersionString: "1.0.3"
-        CFBundleVersion: "4"
+        CFBundleShortVersionString: "1.0.4"
+        CFBundleVersion: "5"
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations:

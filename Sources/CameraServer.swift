@@ -63,9 +63,15 @@ final class CameraServer: NSObject, ObservableObject {
     private let netQueue = DispatchQueue(label: "watchcam.net")
 
     private var listener: NWListener?
+    private var listenerFallbackWork: DispatchWorkItem?
     private var pending: [ObjectIdentifier: NWConnection] = [:]
     private var clientsMap: [ObjectIdentifier: NWConnection] = [:]
     private var audioClients: [ObjectIdentifier: NWConnection] = [:]
+    /// 网页连接 → 网页实例 ID（/stream、/audio 带上，/state 心跳刷新）
+    private var connCID: [ObjectIdentifier: String] = [:]
+    private var cidConns: [String: Set<ObjectIdentifier>] = [:]
+    private var cidLastSeen: [String: Date] = [:]
+    private var cidSweepTimer: DispatchSourceTimer?
 
     // sessionQueue 私有状态
     private var monitoring = false
@@ -103,6 +109,7 @@ final class CameraServer: NSObject, ObservableObject {
     // MARK: - 对外控制
 
     func start() {
+        guard !isMonitoring else { return }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             begin()
@@ -137,6 +144,10 @@ final class CameraServer: NSObject, ObservableObject {
         }
         netQueue.async { [weak self] in
             guard let self = self else { return }
+            self.listenerFallbackWork?.cancel()
+            self.listenerFallbackWork = nil
+            self.cidSweepTimer?.cancel()
+            self.cidSweepTimer = nil
             self.listener?.cancel()
             self.listener = nil
             for (_, conn) in self.clientsMap { conn.cancel() }
@@ -145,6 +156,9 @@ final class CameraServer: NSObject, ObservableObject {
             self.clientsMap.removeAll()
             self.pending.removeAll()
             self.audioClients.removeAll()
+            self.connCID.removeAll()
+            self.cidConns.removeAll()
+            self.cidLastSeen.removeAll()
             self.latestJPEG = nil
             DispatchQueue.main.async {
                 self.clients = 0
@@ -201,6 +215,7 @@ final class CameraServer: NSObject, ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         startListener()
+        startSweepTimer()
     }
 
     private func preset(for q: Int) -> AVCaptureSession.Preset {
@@ -474,52 +489,136 @@ final class CameraServer: NSObject, ObservableObject {
 
     private static let preferredPort: UInt16 = 8080
 
+    /// 监听器统一在 netQueue 上创建并持有，避免「先 start 再异步赋值」期间被释放。
+    /// 结束监控后马上重新开始时，8080 端口可能还没被旧 listener 释放，此时 NWListener
+    /// 会进入 `.waiting`（而不是 `.failed`）。这里先等 1.5 秒，仍不可用就退回系统分配端口。
     private func startListener(port: UInt16 = CameraServer.preferredPort) {
-        do {
-            let params = NWParameters.tcp
-            params.includePeerToPeer = true
-            let endpointPort = NWEndpoint.Port(rawValue: port) ?? .any
-            let l = try NWListener(using: params, on: endpointPort)
-            l.service = NWListener.Service(name: UIDevice.current.name, type: "_watchcam._tcp")
-            l.newConnectionHandler = { [weak self] conn in
-                self?.accept(conn)
-            }
-            l.stateUpdateHandler = { [weak self, weak l] state in
-                guard let self = self else { return }
-                switch state {
-                case .ready:
-                    let actual = l?.port?.rawValue ?? port
-                    DispatchQueue.main.async {
-                        self.port = actual
-                        self.localIP = CameraServer.wifiAddress()
-                    }
-                case .failed(let error):
-                    // 首选端口被占用时退回系统分配端口，保证网页总能打开
-                    if port != 0 {
-                        self.startListener(port: 0)
-                    } else {
-                        DispatchQueue.main.async {
-                            self.lastError = error.localizedDescription
-                        }
-                    }
-                default:
-                    break
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.listenerFallbackWork?.cancel()
+            self.listenerFallbackWork = nil
+            self.listener?.cancel()
+            self.listener = nil
+            do {
+                let params = NWParameters.tcp
+                params.includePeerToPeer = true
+                let endpointPort = NWEndpoint.Port(rawValue: port) ?? .any
+                let l = try NWListener(using: params, on: endpointPort)
+                l.service = NWListener.Service(name: UIDevice.current.name, type: "_watchcam._tcp")
+                l.newConnectionHandler = { [weak self] conn in
+                    self?.accept(conn)
                 }
-            }
-            l.start(queue: netQueue)
-            netQueue.async {
-                self.listener?.cancel()
+                l.stateUpdateHandler = { [weak self, weak l] state in
+                    guard let self = self, let l = l else { return }
+                    switch state {
+                    case .ready:
+                        self.listenerFallbackWork?.cancel()
+                        self.listenerFallbackWork = nil
+                        let actual = l.port?.rawValue ?? port
+                        DispatchQueue.main.async {
+                            self.port = actual
+                            self.localIP = CameraServer.wifiAddress()
+                        }
+                    case .waiting(let error):
+                        if port != 0 {
+                            self.scheduleListenerFallback()
+                        } else {
+                            DispatchQueue.main.async {
+                                self.lastError = error.localizedDescription
+                            }
+                        }
+                    case .failed(let error):
+                        if port != 0 {
+                            self.scheduleListenerFallback(immediate: true)
+                        } else {
+                            DispatchQueue.main.async {
+                                self.lastError = error.localizedDescription
+                            }
+                        }
+                    default:
+                        break
+                    }
+                }
                 self.listener = l
-            }
-        } catch {
-            if port != 0 {
-                startListener(port: 0)
-            } else {
-                DispatchQueue.main.async {
-                    self.lastError = error.localizedDescription
+                l.start(queue: self.netQueue)
+            } catch {
+                if port != 0 {
+                    self.startListener(port: 0)
+                } else {
+                    DispatchQueue.main.async {
+                        self.lastError = error.localizedDescription
+                    }
                 }
             }
         }
+    }
+
+    private func scheduleListenerFallback(immediate: Bool = false) {
+        if listenerFallbackWork != nil { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.listenerFallbackWork = nil
+            guard let current = self.listener else { return }
+            if case .ready = current.state { return }
+            current.cancel()
+            self.listener = nil
+            self.startListener(port: 0)
+        }
+        listenerFallbackWork = work
+        if immediate {
+            netQueue.async(execute: work)
+        } else {
+            netQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+        }
+    }
+
+    // MARK: - 观看端存活检测（兜底）
+
+    private func startSweepTimer() {
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.cidSweepTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: self.netQueue)
+            timer.schedule(deadline: .now() + 3, repeating: 3)
+            timer.setEventHandler { [weak self] in
+                self?.sweepStaleClients()
+            }
+            self.cidSweepTimer = timer
+            timer.resume()
+        }
+    }
+
+    /// 网页每秒轮询 `/state` 刷新心跳；超过 12 秒没有心跳就认为页面已关闭，
+    /// 主动断开它的 `/stream`、`/audio` 连接，避免僵尸连接让摄像头一直开着。
+    private func sweepStaleClients() {
+        let now = Date()
+        var stale: [NWConnection] = []
+        for (id, cid) in connCID {
+            guard let last = cidLastSeen[cid], now.timeIntervalSince(last) > 12 else { continue }
+            if let conn = clientsMap[id] ?? audioClients[id] {
+                stale.append(conn)
+            }
+        }
+        for conn in stale {
+            drop(conn)
+        }
+        let orphan = cidLastSeen.keys.filter { cidConns[$0] == nil }
+        for cid in orphan {
+            cidLastSeen.removeValue(forKey: cid)
+        }
+    }
+
+    /// 收到网页 `pagehide` 的 `/leave` 通知后，立即断开该页面实例的所有连接。
+    private func closeCID(_ cid: String) {
+        guard let ids = cidConns[cid] else { return }
+        for id in ids {
+            if let conn = clientsMap[id] ?? audioClients[id] {
+                drop(conn)
+            } else {
+                connCID.removeValue(forKey: id)
+            }
+        }
+        cidConns.removeValue(forKey: cid)
     }
 
     private func accept(_ conn: NWConnection) {
@@ -564,6 +663,19 @@ final class CameraServer: NSObject, ObservableObject {
             respond(conn, status: "200 OK", type: "text/html; charset=utf-8", body: Data(html.utf8))
         case "/stream", "/mjpeg", "/video":
             let id = ObjectIdentifier(conn)
+            let cid = req.query["cid"] ?? ""
+            if !cid.isEmpty {
+                // 同一页面重连时，先关掉它之前的 stream 连接，避免僵尸连接
+                let olds = (cidConns[cid] ?? []).filter { $0 != id && clientsMap[$0] != nil }
+                for old in olds {
+                    if let oldConn = clientsMap[old] {
+                        drop(oldConn)
+                    }
+                }
+                connCID[id] = cid
+                cidConns[cid, default: []].insert(id)
+                cidLastSeen[cid] = Date()
+            }
             let wasEmpty = clientsMap.isEmpty
             clientsMap[id] = conn
             let count = clientsMap.count
@@ -579,6 +691,12 @@ final class CameraServer: NSObject, ObservableObject {
             watchForClose(conn)
         case "/audio":
             let id = ObjectIdentifier(conn)
+            let cid = req.query["cid"] ?? ""
+            if !cid.isEmpty {
+                connCID[id] = cid
+                cidConns[cid, default: []].insert(id)
+                cidLastSeen[cid] = Date()
+            }
             audioClients[id] = conn
             let header = "HTTP/1.1 200 OK\r\nContent-Type: audio/L16;rate=16000;channels=1\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             conn.send(content: Data(header.utf8), completion: .idempotent)
@@ -591,7 +709,15 @@ final class CameraServer: NSObject, ObservableObject {
                         body: Data("画面尚未就绪，请稍后重试。".utf8))
             }
         case "/state":
+            if let cid = req.query["cid"], !cid.isEmpty {
+                cidLastSeen[cid] = Date()
+            }
             respond(conn, status: "200 OK", type: "application/json; charset=utf-8", body: stateData())
+        case "/leave":
+            if let cid = req.query["cid"], !cid.isEmpty {
+                closeCID(cid)
+            }
+            respond(conn, status: "204 No Content", type: "text/plain; charset=utf-8", body: Data())
         case "/control":
             handleControl(conn, query: req.query)
         case "/favicon.ico":
@@ -924,6 +1050,22 @@ final class CameraServer: NSObject, ObservableObject {
           var zval = document.getElementById('zval');
           var toast = document.getElementById('toast');
           var reBtn = document.getElementById('re');
+          // 每个页面实例一个 cid：/stream、/audio 带上，/state 轮询刷新心跳；
+          // 页面关闭时用 sendBeacon 通知 /leave，让手机立刻释放摄像头。
+          var cid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+          function leave() {
+            try {
+              if (navigator.sendBeacon) { navigator.sendBeacon('/leave?cid=' + cid); }
+            } catch (e) {}
+          }
+          window.addEventListener('pagehide', leave);
+          window.addEventListener('beforeunload', leave);
+          window.addEventListener('pageshow', function (e) {
+            if (e.persisted) {
+              cid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+              connect();
+            }
+          });
           var connected = false;
           var connectTimer = null;
           var toastTimer = null;
@@ -972,7 +1114,7 @@ final class CameraServer: NSObject, ObservableObject {
             if (audioCtx.resume) { audioCtx.resume(); }
             audioNext = 0;
             audioAbort = new AbortController();
-            fetch('/audio?t=' + Date.now(), { signal: audioAbort.signal, cache: 'no-store' }).then(function (res) {
+            fetch('/audio?cid=' + cid + '&t=' + Date.now(), { signal: audioAbort.signal, cache: 'no-store' }).then(function (res) {
               if (!res.ok || !res.body) { throw new Error('audio'); }
               var reader = res.body.getReader();
               var leftover = new Uint8Array(0);
@@ -1050,7 +1192,7 @@ final class CameraServer: NSObject, ObservableObject {
           }
 
           function refresh() {
-            fetch('/state?t=' + Date.now(), { cache: 'no-store' })
+            fetch('/state?cid=' + cid + '&t=' + Date.now(), { cache: 'no-store' })
               .then(function (r) { return r.json(); })
               .then(applyState)
               .catch(function () {});
@@ -1072,7 +1214,7 @@ final class CameraServer: NSObject, ObservableObject {
             hint.style.display = 'block';
             hint.textContent = '正在开启手机摄像头…';
             clearTimeout(connectTimer);
-            v.src = '/stream?t=' + Date.now();
+            v.src = '/stream?cid=' + cid + '&t=' + Date.now();
             connectTimer = setTimeout(function () {
               connected = true;
               refresh();
@@ -1146,8 +1288,16 @@ final class CameraServer: NSObject, ObservableObject {
     }
 
     private func broadcast(_ jpeg: Data) {
+        var dead: [NWConnection] = []
         for (_, conn) in clientsMap {
-            sendFrame(jpeg, to: conn)
+            if case .ready = conn.state {
+                sendFrame(jpeg, to: conn)
+            } else {
+                dead.append(conn)
+            }
+        }
+        for conn in dead {
+            drop(conn)
         }
     }
 
@@ -1162,6 +1312,12 @@ final class CameraServer: NSObject, ObservableObject {
     private func drop(_ conn: NWConnection) {
         let id = ObjectIdentifier(conn)
         pending[id] = nil
+        if let cid = connCID.removeValue(forKey: id) {
+            cidConns[cid]?.remove(id)
+            if cidConns[cid]?.isEmpty ?? true {
+                cidConns.removeValue(forKey: cid)
+            }
+        }
         if audioClients.removeValue(forKey: id) != nil {
             conn.cancel()
             return
